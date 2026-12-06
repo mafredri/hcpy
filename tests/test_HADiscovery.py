@@ -1352,5 +1352,51 @@ class TestHADiscovery:
         assert number["max"] == 266400.0
 
 
+class TestHADiscoveryMqttDisconnected:
+    def test_configs_reach_broker_after_reconnect(
+        self, paho_client, sample_discovery_config, device_state
+    ):
+        """Every config that publish_ha_discovery sends while MQTT is down reaches the
+        broker after the reconnect. The device has one feature for each publish call."""
+        config = sample_discovery_config.copy()
+        config["MAGIC_OVERRIDES"] = {
+            "BSH.Common.Event.ProgramFinished": {"additive_binary_sensor": True}
+        }
+        device = {
+            "name": "test_device",
+            "features": {
+                "6": {
+                    "name": "BSH.Common.Command.AcknowledgeEvent",
+                    "access": "writeOnly",
+                    "available": "true",
+                    "refCID": "15",
+                    "refDID": "81",
+                },
+                "540": {
+                    "name": "BSH.Common.Event.ProgramFinished",
+                    "access": "read",
+                    "available": "true",
+                    "handling": "acknowledge",
+                    "values": {"0": "Off", "1": "Present", "2": "Confirmed"},
+                },
+            },
+        }
+        paho_client.connected = False
+
+        with patch("builtins.open", mock_open(read_data=json.dumps(config))):
+            publish_ha_discovery(
+                "test_config.yaml", device, device_state, paho_client, "test/device", False
+            )
+        assert paho_client.retained == {}
+        paho_client.reconnect()
+
+        assert set(paho_client.retained) == {
+            "homeassistant/select/hcpy/test_device_acknowledgeevent/config",
+            "homeassistant/event/hcpy/test_device_bsh_common_event_programfinished/config",
+            "homeassistant/binary_sensor/hcpy/"
+            "test_device_bsh_common_event_programfinished_active/config",
+        }
+
+
 if __name__ == "__main__":
     pytest.main([__file__])

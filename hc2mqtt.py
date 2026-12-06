@@ -57,36 +57,35 @@ def handle_device_message(msg, mydevice, published_state, client, mqtt_topic, na
     if not changed and not events:
         return
 
-    if client.is_connected():
-        for key, value in events.items():
-            event_topic_name = key.lower().replace(".", "_")
-            hcprint(
-                name,
-                f"publish to {mqtt_topic}/event/{event_topic_name}",
-            )
-            client.publish(
-                f"{mqtt_topic}/event/{event_topic_name}",
-                json.dumps(value),
-                retain=True,
-            )
-        if changed:
-            if debug:
-                hcprint(name, f"publishing {len(changed)} changed keys: {json.dumps(changed)}")
-            for key, value in changed.items():
-                state_topic_name = key.lower().replace(".", "_")
-                if isinstance(value, dict):
-                    value = json.dumps(value)
-                client.publish(
-                    f"{mqtt_topic}/state/{state_topic_name}",
-                    str(value),
-                    retain=True,
-                )
-                published_state[key] = changed[key]
-    else:
+    # If MQTT is disconnected, paho drops a QoS 0 message. paho keeps a QoS 1 message in a
+    # queue and sends it after the reconnect. Thus the broker receives each value and event
+    # without a new device message.
+    for key, value in events.items():
+        event_topic_name = key.lower().replace(".", "_")
         hcprint(
             name,
-            "ERROR Unable to publish update as mqtt is not connected.",
+            f"publish to {mqtt_topic}/event/{event_topic_name}",
         )
+        client.publish(
+            f"{mqtt_topic}/event/{event_topic_name}",
+            json.dumps(value),
+            qos=1,
+            retain=True,
+        )
+    if changed:
+        if debug:
+            hcprint(name, f"publishing {len(changed)} changed keys: {json.dumps(changed)}")
+        for key, value in changed.items():
+            state_topic_name = key.lower().replace(".", "_")
+            if isinstance(value, dict):
+                value = json.dumps(value)
+            client.publish(
+                f"{mqtt_topic}/state/{state_topic_name}",
+                str(value),
+                qos=1,
+                retain=True,
+            )
+            published_state[key] = changed[key]
 
 
 @click.command()
@@ -297,10 +296,10 @@ def client_connect(
             print(repr(e))
 
     def on_open(ws):
-        client.publish(f"{mqtt_topic}/LWT", "online", retain=True)
+        client.publish(f"{mqtt_topic}/LWT", "online", qos=1, retain=True)
 
     def on_close(ws, code, message):
-        client.publish(f"{mqtt_topic}/LWT", "offline", retain=True)
+        client.publish(f"{mqtt_topic}/LWT", "offline", qos=1, retain=True)
         hcprint(device["name"], "websocket closed, reconnecting...")
 
     retry_delay = 5
@@ -317,7 +316,7 @@ def client_connect(
             retry_delay = 5
         except Exception as e:
             print(now(), device["name"], "ERROR", e, file=sys.stderr, flush=True)
-            client.publish(f"{mqtt_topic}/LWT", "offline", retain=True)
+            client.publish(f"{mqtt_topic}/LWT", "offline", qos=1, retain=True)
 
         hcprint(name, f"reconnecting in {retry_delay}s")
         if shutdown:

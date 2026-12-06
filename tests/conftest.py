@@ -22,6 +22,47 @@ def device_state():
     }
 
 
+class FakePahoClient:
+    """Model the paho-mqtt 1.6.1 publish contract and the retained store of a broker.
+
+    If the client is disconnected, publish() drops a QoS 0 message and keeps a QoS 1
+    message in a queue. reconnect() sends the queued messages in publish order. The
+    broker keeps the last retained payload of each topic. An empty payload deletes it.
+    """
+
+    def __init__(self):
+        self.connected = True
+        self.queue = []
+        self.retained = {}
+
+    def publish(self, topic, payload=None, qos=0, retain=False):
+        message = (topic, "" if payload is None else str(payload), retain)
+        if self.connected:
+            self._deliver(*message)
+        elif qos > 0:
+            self.queue.append(message)
+
+    def reconnect(self):
+        self.connected = True
+        queue, self.queue = self.queue, []
+        for message in queue:
+            self._deliver(*message)
+
+    def _deliver(self, topic, payload, retain):
+        if not retain:
+            return
+        if payload == "":
+            self.retained.pop(topic, None)
+        else:
+            self.retained[topic] = payload
+
+
+@pytest.fixture
+def paho_client():
+    """Connected FakePahoClient. Set .connected = False to model an MQTT outage."""
+    return FakePahoClient()
+
+
 @pytest.fixture
 def mock_mqtt_client():
     """Mock MQTT client for testing"""

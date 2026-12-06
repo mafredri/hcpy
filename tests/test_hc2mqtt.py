@@ -13,11 +13,9 @@ def make_device(state=None):
     return device
 
 
-def make_client(connected=True):
+def make_client():
     """Build a mock MQTT client."""
-    client = Mock()
-    client.is_connected.return_value = connected
-    return client
+    return Mock()
 
 
 def published_payloads(client):
@@ -464,48 +462,108 @@ class TestDictComparison:
 
 @patch("hc2mqtt.hcprint")
 class TestMqttDisconnected:
-    def test_state_updated_when_disconnected(self, _hcprint):
-        client = make_client(connected=False)
+    def test_state_updated_when_disconnected(self, _hcprint, paho_client):
+        paho_client.connected = False
         device = make_device()
         ps = {}
 
         handle_device_message(
-            {"BSH.Common.Status.DoorState": "Closed"}, device, ps, client, TOPIC, NAME
+            {"BSH.Common.Status.DoorState": "Closed"}, device, ps, paho_client, TOPIC, NAME
         )
 
         assert device.state["BSH.Common.Status.DoorState"] == "Closed"
 
-    def test_published_state_not_updated_when_disconnected(self, _hcprint):
-        client = make_client(connected=False)
+    def test_state_change_reaches_broker_after_reconnect(self, _hcprint, paho_client):
+        paho_client.connected = False
         device = make_device()
         ps = {}
 
         handle_device_message(
-            {"BSH.Common.Status.DoorState": "Closed"}, device, ps, client, TOPIC, NAME
+            {"BSH.Common.Status.DoorState": "Closed"}, device, ps, paho_client, TOPIC, NAME
         )
+        assert paho_client.retained == {}
 
-        assert "BSH.Common.Status.DoorState" not in ps
-        client.publish.assert_not_called()
+        paho_client.reconnect()
 
-    def test_stale_value_published_after_reconnect(self, _hcprint):
-        """If the value didn't change between disconnect and reconnect,
-        it still gets published because published_state never recorded it."""
-        client = make_client(connected=False)
+        assert paho_client.retained == {f"{TOPIC}/state/bsh_common_status_doorstate": "Closed"}
+
+    def test_event_reaches_broker_after_reconnect(self, _hcprint, paho_client):
+        paho_client.connected = False
         device = make_device()
         ps = {}
 
         handle_device_message(
-            {"BSH.Common.Status.DoorState": "Closed"}, device, ps, client, TOPIC, NAME
+            {"BSH.Common.Event.ProgramFinished": "Present"}, device, ps, paho_client, TOPIC, NAME
         )
+        assert paho_client.retained == {}
 
-        client.is_connected.return_value = True
-        # Same value, but published_state doesn't have it.
-        handle_device_message(
-            {"BSH.Common.Status.DoorState": "Closed"}, device, ps, client, TOPIC, NAME
+        paho_client.reconnect()
+
+        payload = paho_client.retained[f"{TOPIC}/event/bsh_common_event_programfinished"]
+        assert json.loads(payload) == {"event_type": "Present"}
+
+
+@patch("hc2mqtt.time")
+@patch("hc2mqtt.HCSocket")
+@patch("hc2mqtt.HCDevice")
+@patch("hc2mqtt.hcprint")
+class TestDeviceLwtMqttDisconnected:
+    """client_connect publishes the device LWT while MQTT is down."""
+
+    DEVICE = {"host": "h", "name": "test", "key": "k", "features": {}}
+    LWT_TOPIC = f"{TOPIC}/LWT"
+
+    def _make_device(self, run_forever):
+        dev = Mock()
+        dev.state = {}
+        dev.run_forever = run_forever
+        return dev
+
+    def _run(self, client):
+        with pytest.raises(SystemExit):
+            client_connect(client, self.DEVICE, TOPIC, "", False)
+
+    def test_online_reaches_broker_after_reconnect(
+        self, _print, MockDevice, MockSocket, _time, paho_client
+    ):
+        paho_client.connected = False
+        MockDevice.return_value = self._make_device(
+            lambda on_message, on_open, on_close: on_open(Mock())
         )
+        MockSocket.side_effect = [Mock(), SystemExit]
 
-        assert client.publish.call_count == 1
-        assert ps["BSH.Common.Status.DoorState"] == "Closed"
+        self._run(paho_client)
+        assert paho_client.retained == {}
+        paho_client.reconnect()
+
+        assert paho_client.retained == {self.LWT_TOPIC: "online"}
+
+    def test_offline_on_close_reaches_broker_after_reconnect(
+        self, _print, MockDevice, MockSocket, _time, paho_client
+    ):
+        paho_client.connected = False
+        MockDevice.return_value = self._make_device(
+            lambda on_message, on_open, on_close: on_close(Mock(), 1006, "")
+        )
+        MockSocket.side_effect = [Mock(), SystemExit]
+
+        self._run(paho_client)
+        assert paho_client.retained == {}
+        paho_client.reconnect()
+
+        assert paho_client.retained == {self.LWT_TOPIC: "offline"}
+
+    def test_offline_on_error_reaches_broker_after_reconnect(
+        self, _print, MockDevice, MockSocket, _time, paho_client
+    ):
+        paho_client.connected = False
+        MockSocket.side_effect = [OSError("connection refused"), SystemExit]
+
+        self._run(paho_client)
+        assert paho_client.retained == {}
+        paho_client.reconnect()
+
+        assert paho_client.retained == {self.LWT_TOPIC: "offline"}
 
 
 @patch("hc2mqtt.hcprint")

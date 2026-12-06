@@ -241,7 +241,7 @@ def publish_ha_discovery(
                 ack_topic = clean_international_text(
                     f"{HA_DISCOVERY_PREFIX}/select/hcpy/" f"{device_ident}_acknowledgeevent/config"
                 )
-                client.publish(ack_topic, json.dumps(ack_payload), retain=True)
+                client.publish(ack_topic, json.dumps(ack_payload), qos=1, retain=True)
             continue
 
         if (
@@ -463,7 +463,7 @@ def publish_ha_discovery(
                 if k not in ("additive_binary_sensor", "additive_binary_sensor_config")
             }
 
-        client.publish(discovery_topic, json.dumps(discovery_payload), retain=True)
+        client.publish(discovery_topic, json.dumps(discovery_payload), qos=1, retain=True)
 
         # Additive binary_sensor: mirror an event feature (Present -> ON,
         # Off -> OFF) as a binary_sensor WITHOUT replacing the event entity.
@@ -502,4 +502,4 @@ def publish_ha_discovery(
                 f"{HA_DISCOVERY_PREFIX}/binary_sensor/hcpy/"
                 f"{device_ident}_{feature_id}_active/config"
             )
-            client.publish(binary_topic, json.dumps(binary_payload), retain=True)
+            client.publish(binary_topic, json.dumps(binary_payload), qos=1, retain=True)
