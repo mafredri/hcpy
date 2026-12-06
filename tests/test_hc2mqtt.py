@@ -1,9 +1,12 @@
 import json
+import threading
+from contextlib import ExitStack
 from unittest.mock import Mock, patch
 
 import pytest
 
-from hc2mqtt import client_connect, handle_device_message
+from hc2mqtt import RetainedMessages, client_connect, handle_device_message, hc2mqtt
+from tests.fake_mqtt import FakeBroker
 
 
 def make_device(state=None):
@@ -13,11 +16,16 @@ def make_device(state=None):
     return device
 
 
-def make_client(connected=True):
+def make_client():
     """Build a mock MQTT client."""
-    client = Mock()
-    client.is_connected.return_value = connected
-    return client
+    return Mock()
+
+
+def make_retained(client, payloads=None):
+    """Build a RetainedMessages whose state dict holds payloads, as {topic: payload}."""
+    retained = RetainedMessages(client)
+    retained.state.update(payloads or {})
+    return retained
 
 
 def published_payloads(client):
@@ -27,6 +35,7 @@ def published_payloads(client):
 
 TOPIC = "homeconnect/TestOven"
 NAME = "TestOven"
+DOOR_TOPIC = f"{TOPIC}/state/bsh_common_status_doorstate"
 
 
 @patch("hc2mqtt.hcprint")
@@ -34,27 +43,27 @@ class TestNoop:
     def test_none_message(self, _hcprint):
         client = make_client()
         device = make_device()
-        ps = {}
-        handle_device_message(None, device, ps, client, TOPIC, NAME)
+        retained = RetainedMessages(client)
+        handle_device_message(None, device, retained, TOPIC, NAME)
         client.publish.assert_not_called()
-        assert ps == {}
+        assert retained.state == {}
 
     def test_empty_message(self, _hcprint):
         client = make_client()
         device = make_device()
-        ps = {}
-        handle_device_message({}, device, ps, client, TOPIC, NAME)
+        retained = RetainedMessages(client)
+        handle_device_message({}, device, retained, TOPIC, NAME)
         client.publish.assert_not_called()
-        assert ps == {}
+        assert retained.state == {}
 
     def test_all_values_unchanged(self, _hcprint):
-        """When every key in the message matches published_state, nothing publishes."""
+        """When every key in the message matches the stored state payload, nothing publishes."""
         client = make_client()
         device = make_device({"BSH.Common.Status.DoorState": "Closed"})
-        ps = {"BSH.Common.Status.DoorState": "Closed"}
+        retained = make_retained(client, {DOOR_TOPIC: "Closed"})
 
         handle_device_message(
-            {"BSH.Common.Status.DoorState": "Closed"}, device, ps, client, TOPIC, NAME
+            {"BSH.Common.Status.DoorState": "Closed"}, device, retained, TOPIC, NAME
         )
         client.publish.assert_not_called()
 
@@ -64,14 +73,14 @@ class TestFirstPublish:
     def test_all_keys_published_when_published_state_empty(self, _hcprint):
         client = make_client()
         device = make_device()
-        ps = {}
+        retained = RetainedMessages(client)
 
         msg = {
             "BSH.Common.Status.DoorState": "Closed",
             "BSH.Common.Setting.PowerState": "On",
             "BSH.Common.Status.OperationState": "Ready",
         }
-        handle_device_message(msg, device, ps, client, TOPIC, NAME)
+        handle_device_message(msg, device, retained, TOPIC, NAME)
 
         assert client.publish.call_count == 3
         payloads = published_payloads(client)
@@ -91,18 +100,21 @@ class TestDiffPublish:
                 "BSH.Common.Status.OperationState": "Ready",
             }
         )
-        ps = {
-            "BSH.Common.Status.DoorState": "Closed",
-            "BSH.Common.Setting.PowerState": "On",
-            "BSH.Common.Status.OperationState": "Ready",
-        }
+        retained = make_retained(
+            client,
+            {
+                DOOR_TOPIC: "Closed",
+                f"{TOPIC}/state/bsh_common_setting_powerstate": "On",
+                f"{TOPIC}/state/bsh_common_status_operationstate": "Ready",
+            },
+        )
 
         msg = {
             "BSH.Common.Status.DoorState": "Open",
             "BSH.Common.Setting.PowerState": "On",
             "BSH.Common.Status.OperationState": "Ready",
         }
-        handle_device_message(msg, device, ps, client, TOPIC, NAME)
+        handle_device_message(msg, device, retained, TOPIC, NAME)
 
         assert client.publish.call_count == 1
         payloads = published_payloads(client)
@@ -115,30 +127,26 @@ class TestNoneValues:
         """A new key with None value is not stored or published."""
         client = make_client()
         device = make_device()
-        ps = {}
+        retained = RetainedMessages(client)
 
-        handle_device_message(
-            {"BSH.Common.Status.DoorState": None}, device, ps, client, TOPIC, NAME
-        )
+        handle_device_message({"BSH.Common.Status.DoorState": None}, device, retained, TOPIC, NAME)
 
         client.publish.assert_not_called()
         assert "BSH.Common.Status.DoorState" not in device.state
-        assert "BSH.Common.Status.DoorState" not in ps
+        assert retained.state == {}
 
     def test_none_for_existing_key_published(self, _hcprint):
         """An existing key set to None is a real change and gets published."""
         client = make_client()
         device = make_device({"BSH.Common.Status.DoorState": "Closed"})
-        ps = {"BSH.Common.Status.DoorState": "Closed"}
+        retained = make_retained(client, {DOOR_TOPIC: "Closed"})
 
-        handle_device_message(
-            {"BSH.Common.Status.DoorState": None}, device, ps, client, TOPIC, NAME
-        )
+        handle_device_message({"BSH.Common.Status.DoorState": None}, device, retained, TOPIC, NAME)
 
         assert client.publish.call_count == 1
         payloads = published_payloads(client)
         assert payloads[f"{TOPIC}/state/bsh_common_status_doorstate"] == "None"
-        assert ps["BSH.Common.Status.DoorState"] is None
+        assert retained.state[DOOR_TOPIC] == "None"
         assert device.state["BSH.Common.Status.DoorState"] is None
 
 
@@ -147,10 +155,10 @@ class TestEvents:
     def test_event_published_to_event_topic(self, _hcprint):
         client = make_client()
         device = make_device()
-        ps = {}
+        retained = RetainedMessages(client)
 
         msg = {"BSH.Common.Event.ProgramFinished": "Program Finished"}
-        handle_device_message(msg, device, ps, client, TOPIC, NAME)
+        handle_device_message(msg, device, retained, TOPIC, NAME)
 
         assert client.publish.call_count == 1
         topic, payload = client.publish.call_args.args[0], client.publish.call_args.args[1]
@@ -160,23 +168,23 @@ class TestEvents:
     def test_event_not_stored_in_state(self, _hcprint):
         client = make_client()
         device = make_device()
-        ps = {}
+        retained = RetainedMessages(client)
 
         msg = {"BSH.Common.Event.ProgramFinished": "Program Finished"}
-        handle_device_message(msg, device, ps, client, TOPIC, NAME)
+        handle_device_message(msg, device, retained, TOPIC, NAME)
 
         assert "BSH.Common.Event.ProgramFinished" not in device.state
-        assert "BSH.Common.Event.ProgramFinished" not in ps
+        assert retained.state == {}
 
     def test_event_not_stored_in_published_state(self, _hcprint):
         """Events bypass the diff mechanism entirely."""
         client = make_client()
         device = make_device()
-        ps = {}
+        retained = RetainedMessages(client)
 
         msg = {"BSH.Common.Event.ProgramFinished": "Done"}
-        handle_device_message(msg, device, ps, client, TOPIC, NAME)
-        handle_device_message(msg, device, ps, client, TOPIC, NAME)
+        handle_device_message(msg, device, retained, TOPIC, NAME)
+        handle_device_message(msg, device, retained, TOPIC, NAME)
 
         # Event published both times since it's not diffed.
         event_calls = [c for c in client.publish.call_args_list if "event/" in c.args[0]]
@@ -185,13 +193,13 @@ class TestEvents:
     def test_mixed_events_and_state(self, _hcprint):
         client = make_client()
         device = make_device()
-        ps = {}
+        retained = RetainedMessages(client)
 
         msg = {
             "BSH.Common.Status.DoorState": "Closed",
             "BSH.Common.Event.ProgramFinished": "Done",
         }
-        handle_device_message(msg, device, ps, client, TOPIC, NAME)
+        handle_device_message(msg, device, retained, TOPIC, NAME)
 
         payloads = published_payloads(client)
         assert f"{TOPIC}/state/bsh_common_status_doorstate" in payloads
@@ -235,7 +243,7 @@ class TestClientConnectDiscovery:
 
         with pytest.raises(SystemExit):
             client_connect(
-                client,
+                RetainedMessages(client),
                 self.DEVICE,
                 TOPIC,
                 "",
@@ -258,7 +266,7 @@ class TestClientConnectDiscovery:
 
         with pytest.raises(SystemExit):
             client_connect(
-                make_client(),
+                RetainedMessages(make_client()),
                 self.DEVICE,
                 TOPIC,
                 "",
@@ -281,7 +289,7 @@ class TestClientConnectDiscovery:
 
         with pytest.raises(SystemExit):
             client_connect(
-                client,
+                RetainedMessages(client),
                 self.DEVICE,
                 TOPIC,
                 "",
@@ -308,7 +316,7 @@ class TestClientConnectDiscovery:
 
         with pytest.raises(SystemExit):
             client_connect(
-                client,
+                RetainedMessages(client),
                 self.DEVICE,
                 TOPIC,
                 "",
@@ -330,7 +338,7 @@ class TestClientConnectDiscovery:
 
         with pytest.raises(SystemExit):
             client_connect(
-                make_client(),
+                RetainedMessages(make_client()),
                 self.DEVICE,
                 TOPIC,
                 "",
@@ -345,7 +353,7 @@ class TestClientConnectDiscovery:
 
 @patch("hc2mqtt.hcprint")
 class TestReconnectSync:
-    """When the WebSocket drops and reconnects, published_state.clear() runs
+    """When the WebSocket drops and reconnects, retained.clear(retained.state) runs
     in the while True loop. Everything must republish even if values haven't
     changed, because the broker may have lost retained messages or HA may have
     restarted."""
@@ -355,23 +363,23 @@ class TestReconnectSync:
         arrive -> all keys republish."""
         client = make_client()
         device = make_device()
-        ps = {}
+        retained = RetainedMessages(client)
 
         state = {
             "BSH.Common.Status.DoorState": "Closed",
             "BSH.Common.Setting.PowerState": "On",
             "BSH.Common.Status.OperationState": "Ready",
         }
-        handle_device_message(state, device, ps, client, TOPIC, NAME)
+        handle_device_message(state, device, retained, TOPIC, NAME)
         assert client.publish.call_count == 3
         client.reset_mock()
 
-        # WebSocket drops, while loop creates new HCDevice and clears published_state.
-        ps.clear()
+        # WebSocket drops, while loop creates new HCDevice and clears the state payloads.
+        retained.clear(retained.state)
         device.state.clear()
 
         # Same values arrive from /ro/allMandatoryValues on the new connection.
-        handle_device_message(state, device, ps, client, TOPIC, NAME)
+        handle_device_message(state, device, retained, TOPIC, NAME)
         assert client.publish.call_count == 3
 
 
@@ -383,7 +391,7 @@ class TestPayloadFormat:
     def test_bool_published_as_string(self, _hcprint):
         client = make_client()
         device = make_device()
-        ps = {}
+        retained = RetainedMessages(client)
 
         handle_device_message(
             {
@@ -391,8 +399,7 @@ class TestPayloadFormat:
                 "BSH.Common.Setting.RemoteStart": False,
             },
             device,
-            ps,
-            client,
+            retained,
             TOPIC,
             NAME,
         )
@@ -404,10 +411,10 @@ class TestPayloadFormat:
     def test_integer_published_as_string(self, _hcprint):
         client = make_client()
         device = make_device()
-        ps = {}
+        retained = RetainedMessages(client)
 
         handle_device_message(
-            {"BSH.Common.Option.RemainingTime": 180}, device, ps, client, TOPIC, NAME
+            {"BSH.Common.Option.RemainingTime": 180}, device, retained, TOPIC, NAME
         )
 
         payload = client.publish.call_args.args[1]
@@ -416,13 +423,12 @@ class TestPayloadFormat:
     def test_dict_published_as_json(self, _hcprint):
         client = make_client()
         device = make_device()
-        ps = {}
+        retained = RetainedMessages(client)
 
         handle_device_message(
             {"ipV4": {"ipAddress": "198.51.100.50"}},
             device,
-            ps,
-            client,
+            retained,
             TOPIC,
             NAME,
         )
@@ -433,79 +439,33 @@ class TestPayloadFormat:
 
 @patch("hc2mqtt.hcprint")
 class TestDictComparison:
-    """Dict values (ipV4, ipV6, Timezone) need deep comparison via Python's !=.
+    """Dict values (ipV4, ipV6, Timezone) are compared as their JSON payload.
     These are the only type where equality semantics are non-obvious."""
 
     def test_same_dict_not_republished(self, _hcprint):
         client = make_client()
         device = make_device()
-        ps = {}
+        retained = RetainedMessages(client)
 
         msg = {"ipV4": {"ipAddress": "198.51.100.50"}}
-        handle_device_message(msg, device, ps, client, TOPIC, NAME)
+        handle_device_message(msg, device, retained, TOPIC, NAME)
         client.reset_mock()
 
         # Same dict content, different object.
         msg2 = {"ipV4": {"ipAddress": "198.51.100.50"}}
-        handle_device_message(msg2, device, ps, client, TOPIC, NAME)
+        handle_device_message(msg2, device, retained, TOPIC, NAME)
         client.publish.assert_not_called()
 
     def test_changed_nested_value_republished(self, _hcprint):
         client = make_client()
         device = make_device({"ipV4": {"ipAddress": "198.51.100.50"}})
-        ps = {"ipV4": {"ipAddress": "198.51.100.50"}}
+        retained = make_retained(client, {f"{TOPIC}/state/ipv4": '{"ipAddress": "198.51.100.50"}'})
 
         handle_device_message(
-            {"ipV4": {"ipAddress": "198.51.100.99"}}, device, ps, client, TOPIC, NAME
+            {"ipV4": {"ipAddress": "198.51.100.99"}}, device, retained, TOPIC, NAME
         )
 
         assert client.publish.call_count == 1
-
-
-@patch("hc2mqtt.hcprint")
-class TestMqttDisconnected:
-    def test_state_updated_when_disconnected(self, _hcprint):
-        client = make_client(connected=False)
-        device = make_device()
-        ps = {}
-
-        handle_device_message(
-            {"BSH.Common.Status.DoorState": "Closed"}, device, ps, client, TOPIC, NAME
-        )
-
-        assert device.state["BSH.Common.Status.DoorState"] == "Closed"
-
-    def test_published_state_not_updated_when_disconnected(self, _hcprint):
-        client = make_client(connected=False)
-        device = make_device()
-        ps = {}
-
-        handle_device_message(
-            {"BSH.Common.Status.DoorState": "Closed"}, device, ps, client, TOPIC, NAME
-        )
-
-        assert "BSH.Common.Status.DoorState" not in ps
-        client.publish.assert_not_called()
-
-    def test_stale_value_published_after_reconnect(self, _hcprint):
-        """If the value didn't change between disconnect and reconnect,
-        it still gets published because published_state never recorded it."""
-        client = make_client(connected=False)
-        device = make_device()
-        ps = {}
-
-        handle_device_message(
-            {"BSH.Common.Status.DoorState": "Closed"}, device, ps, client, TOPIC, NAME
-        )
-
-        client.is_connected.return_value = True
-        # Same value, but published_state doesn't have it.
-        handle_device_message(
-            {"BSH.Common.Status.DoorState": "Closed"}, device, ps, client, TOPIC, NAME
-        )
-
-        assert client.publish.call_count == 1
-        assert ps["BSH.Common.Status.DoorState"] == "Closed"
 
 
 @patch("hc2mqtt.hcprint")
@@ -513,10 +473,10 @@ class TestRetainFlag:
     def test_state_published_with_retain(self, _hcprint):
         client = make_client()
         device = make_device()
-        ps = {}
+        retained = RetainedMessages(client)
 
         handle_device_message(
-            {"BSH.Common.Status.DoorState": "Closed"}, device, ps, client, TOPIC, NAME
+            {"BSH.Common.Status.DoorState": "Closed"}, device, retained, TOPIC, NAME
         )
 
         call_kwargs = client.publish.call_args_list[0]
@@ -527,10 +487,10 @@ class TestRetainFlag:
     def test_event_published_with_retain(self, _hcprint):
         client = make_client()
         device = make_device()
-        ps = {}
+        retained = RetainedMessages(client)
 
         handle_device_message(
-            {"BSH.Common.Event.ProgramFinished": "Done"}, device, ps, client, TOPIC, NAME
+            {"BSH.Common.Event.ProgramFinished": "Done"}, device, retained, TOPIC, NAME
         )
 
         call_kwargs = client.publish.call_args_list[0]
@@ -544,10 +504,10 @@ class TestTopicFormatting:
     def test_dots_replaced_with_underscores(self, _hcprint):
         client = make_client()
         device = make_device()
-        ps = {}
+        retained = RetainedMessages(client)
 
         handle_device_message(
-            {"BSH.Common.Status.DoorState": "Closed"}, device, ps, client, TOPIC, NAME
+            {"BSH.Common.Status.DoorState": "Closed"}, device, retained, TOPIC, NAME
         )
 
         topic = client.publish.call_args_list[0].args[0]
@@ -561,18 +521,288 @@ class TestSentinel:
         But a key never published should publish even if the value is None (for existing keys)."""
         client = make_client()
         device = make_device({"BSH.Common.Status.DoorState": "Closed"})
-        ps = {}
+        retained = RetainedMessages(client)
 
         # First time: None for existing key. Never published, so it's new.
-        handle_device_message(
-            {"BSH.Common.Status.DoorState": None}, device, ps, client, TOPIC, NAME
-        )
+        handle_device_message({"BSH.Common.Status.DoorState": None}, device, retained, TOPIC, NAME)
         assert client.publish.call_count == 1
-        assert ps["BSH.Common.Status.DoorState"] is None
+        assert retained.state[DOOR_TOPIC] == "None"
         client.reset_mock()
 
         # Second time: None again. Already published as None, skip.
-        handle_device_message(
-            {"BSH.Common.Status.DoorState": None}, device, ps, client, TOPIC, NAME
-        )
+        handle_device_message({"BSH.Common.Status.DoorState": None}, device, retained, TOPIC, NAME)
         client.publish.assert_not_called()
+
+
+EVENT_TOPIC = f"{TOPIC}/event/bsh_common_event_programfinished"
+LWT_TOPIC = f"{TOPIC}/LWT"
+DEVICE_INFO = {"mac": "AA-BB-CC-DD-EE-FF", "swVersion": "1.0.0"}
+DEVICE = {
+    "host": "h",
+    "name": NAME,
+    "key": "k",
+    "features": {
+        "256": {
+            "name": "BSH.Common.Status.DoorState",
+            "access": "read",
+            "available": "true",
+            "refCID": "03",
+            "refDID": "80",
+            "values": {"0": "Open", "1": "Closed"},
+        },
+        "540": {
+            "name": "BSH.Common.Event.ProgramFinished",
+            "access": "read",
+            "available": "true",
+            "handling": "acknowledge",
+            "values": {"0": "Off", "1": "Present", "2": "Confirmed"},
+        },
+    },
+}
+DISCOVERY_TOPICS = {
+    f"homeassistant/sensor/hcpy/{NAME}_bsh_common_status_doorstate/config",
+    f"homeassistant/event/hcpy/{NAME}_bsh_common_event_programfinished/config",
+}
+
+
+def discovery_topics(broker_retained):
+    return {topic for topic in broker_retained if topic.startswith("homeassistant/")}
+
+
+class Hcpy:
+    """Run hc2mqtt with a FakeBroker as the paho client and one scripted device.
+
+    Patch Thread, so that the test runs the device thread and the republish threads.
+    """
+
+    def __init__(self, tmp_path):
+        self.tmp_path = tmp_path
+        self.broker = FakeBroker()
+        # Stand-in for the shutdown Event of hc2mqtt. wait() returns at once.
+        self.shutdown = Mock()
+        self.shutdown.is_set.return_value = False
+        self.started = []
+        self.MockDevice = None
+
+    def record_thread(self, target, args=(), daemon=None):
+        thread = Mock()
+        thread.target = target
+        thread.args = args
+        thread.start.side_effect = lambda: self.started.append(thread)
+        return thread
+
+    def run(self, *connections, ha_discovery=False):
+        """Run client_connect for the device, with one websocket connection per script.
+
+        Each script runs while its connection is open. It gets a function that delivers
+        one device message. client_connect catches exceptions, so run() raises the first
+        exception of a script again.
+        """
+        devices_file = self.tmp_path / "devices.json"
+        devices_file.write_text(json.dumps([DEVICE]))
+        discovery_file = self.tmp_path / "discovery.yaml"
+        discovery_file.write_text("HA_DISCOVERY_PREFIX: homeassistant\n")
+        # An empty config file, so that a config file of the user has no effect.
+        config_file = self.tmp_path / "config"
+        config_file.write_text("")
+        args = [
+            "--config",
+            str(config_file),
+            "--devices_file",
+            str(devices_file),
+            "--discovery_file",
+            str(discovery_file),
+        ]
+        if ha_discovery:
+            args.append("--ha-discovery")
+        hc2mqtt.main(args, standalone_mode=False)
+        (device_thread,) = self.started
+        self.started.clear()
+
+        def make_device(script, last):
+            device = Mock()
+            device.state = {}
+
+            def run_forever(on_message, on_open, on_close):
+                on_open(Mock())
+                try:
+                    script(on_message)
+                except Exception as e:
+                    errors.append(e)
+                    raise
+                finally:
+                    if last or errors:
+                        self.shutdown.is_set.return_value = True
+
+            device.run_forever = run_forever
+            return device
+
+        errors = []
+        self.MockDevice.side_effect = [
+            make_device(script, i == len(connections) - 1) for i, script in enumerate(connections)
+        ]
+        device_thread.target(*device_thread.args)
+        if errors:
+            raise errors[0]
+
+    def mqtt_connect(self, run=True):
+        """Connect MQTT and return the threads that on_connect starts. Run them if run."""
+        self.broker.reconnect()
+        threads, self.started = self.started, []
+        if run:
+            for thread in threads:
+                thread.target(*thread.args)
+        return threads
+
+
+@pytest.fixture
+def hcpy(tmp_path):
+    harness = Hcpy(tmp_path)
+    with ExitStack() as stack:
+        stack.enter_context(patch("hc2mqtt.mqtt.Client", return_value=harness.broker))
+        stack.enter_context(patch("hc2mqtt.Thread", harness.record_thread))
+        stack.enter_context(patch("hc2mqtt.Event", return_value=harness.shutdown))
+        stack.enter_context(patch("hc2mqtt.signal.signal"))
+        stack.enter_context(patch("hc2mqtt.hcprint"))
+        stack.enter_context(patch("hc2mqtt.HCSocket"))
+        harness.MockDevice = stack.enter_context(patch("hc2mqtt.HCDevice"))
+        yield harness
+
+
+class TestMqttRepublish:
+    """After each MQTT connect, hcpy publishes the retained messages of each device again."""
+
+    def test_state_changed_while_mqtt_down_published_on_connect(self, hcpy):
+        def connection(send):
+            send({"BSH.Common.Status.DoorState": "Closed"})
+            hcpy.broker.connected = False
+            send({"BSH.Common.Status.DoorState": "Open"})
+            assert hcpy.broker.retained[DOOR_TOPIC] == "Closed"
+            hcpy.mqtt_connect()
+
+        hcpy.run(connection)
+
+        assert hcpy.broker.retained[DOOR_TOPIC] == "Open"
+
+    def test_event_not_published_again_on_connect(self, hcpy):
+        """A republish of an event would run the HA automations of the event again."""
+
+        def connection(send):
+            send({"BSH.Common.Event.ProgramFinished": "Present"})
+            hcpy.mqtt_connect()
+
+        hcpy.run(connection)
+
+        topics = [topic for topic, _ in hcpy.broker.published]
+        assert topics.count(LWT_TOPIC) == 2
+        assert topics.count(EVENT_TOPIC) == 1
+
+    def test_discovery_while_mqtt_down_published_on_connect(self, hcpy):
+        def connection(send):
+            hcpy.broker.connected = False
+            send(DEVICE_INFO)
+            hcpy.mqtt_connect()
+
+        hcpy.run(connection, ha_discovery=True)
+
+        assert discovery_topics(hcpy.broker.retained) == DISCOVERY_TOPICS
+
+    def test_device_lwt_while_mqtt_down_published_on_connect(self, hcpy):
+        hcpy.broker.connected = False
+
+        hcpy.run(lambda send: hcpy.mqtt_connect())
+
+        assert hcpy.broker.retained[LWT_TOPIC] == "online"
+
+    def test_broker_that_lost_retained_messages_gets_them_on_connect(self, hcpy):
+        before = {}
+
+        def connection(send):
+            send(DEVICE_INFO)
+            send({"BSH.Common.Status.DoorState": "Closed"})
+            send({"BSH.Common.Event.ProgramFinished": "Present"})
+            before.update(hcpy.broker.retained)
+            # The broker restarts without persistence.
+            hcpy.broker.connected = False
+            hcpy.broker.retained.clear()
+            hcpy.mqtt_connect()
+
+        hcpy.run(connection, ha_discovery=True)
+
+        assert {LWT_TOPIC, DOOR_TOPIC, EVENT_TOPIC} | DISCOVERY_TOPICS <= set(before)
+        del before[EVENT_TOPIC]
+        assert hcpy.broker.retained == {**before, "homeconnect/LWT": "online"}
+
+    def test_discovery_of_previous_websocket_connection_not_published(self, hcpy):
+        def first(send):
+            send(DEVICE_INFO)
+            assert discovery_topics(hcpy.broker.retained) == DISCOVERY_TOPICS
+
+        def second(send):
+            # Device info of this connection did not arrive yet.
+            hcpy.broker.connected = False
+            hcpy.broker.retained.clear()
+            hcpy.mqtt_connect()
+
+        hcpy.run(first, second, ha_discovery=True)
+
+        assert hcpy.broker.retained[LWT_TOPIC] == "online"
+        assert discovery_topics(hcpy.broker.retained) == set()
+
+    def test_republish_racing_new_value_leaves_newest_on_broker(self, hcpy):
+        """A republish stores no old value on the broker after a newer one.
+
+        The republish starts to publish Closed. Then the device thread delivers Open. The
+        republish continues only after the device thread waits for the lock, or after
+        it published Open if there is no lock.
+        """
+        progressed = threading.Event()
+        republish_publishes_door = threading.Event()
+        resume_republish = threading.Event()
+
+        class SignalingLock:
+            """Lock that sets progressed when a thread must wait for it."""
+
+            def __init__(self):
+                self.lock = threading.Lock()
+
+            def __enter__(self):
+                if not self.lock.acquire(blocking=False):
+                    progressed.set()
+                    self.lock.acquire()
+
+            def __exit__(self, *exc):
+                self.lock.release()
+
+        def connection(send):
+            send({"BSH.Common.Status.DoorState": "Closed"})
+            (republish,) = hcpy.mqtt_connect(run=False)
+            republish_thread = threading.Thread(target=republish.target, args=republish.args)
+            broker_publish = hcpy.broker.publish
+
+            def publish(topic, payload=None, qos=0, retain=False):
+                if threading.current_thread() is republish_thread and topic == DOOR_TOPIC:
+                    republish_publishes_door.set()
+                    resume_republish.wait()
+                broker_publish(topic, payload, qos, retain)
+
+            def device():
+                send({"BSH.Common.Status.DoorState": "Open"})
+                progressed.set()
+
+            hcpy.broker.publish = publish
+            republish_thread.start()
+            assert republish_publishes_door.wait(timeout=5)
+            device_thread = threading.Thread(target=device)
+            device_thread.start()
+            assert progressed.wait(timeout=5)
+            resume_republish.set()
+            republish_thread.join()
+            device_thread.join()
+
+        with patch("hc2mqtt.Lock", SignalingLock):
+            hcpy.run(connection)
+
+        door = [payload for topic, payload in hcpy.broker.published if topic == DOOR_TOPIC]
+        assert door == ["Closed", "Closed", "Open"]
+        assert hcpy.broker.retained[DOOR_TOPIC] == "Open"
