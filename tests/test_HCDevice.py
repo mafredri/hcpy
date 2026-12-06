@@ -1,3 +1,4 @@
+import json
 from unittest.mock import Mock, patch
 
 import pytest
@@ -374,3 +375,97 @@ class TestProgramData:
         dev = self.make_soven_device()
         with pytest.raises(TypeError):
             dev.test_program_data([{"options": []}])
+
+
+BT_START = "BSH.Common.Command.StartBluetoothPresenceDetection"
+
+
+def make_feature_device(feature):
+    """Build an HCDevice with uid 39 described by feature."""
+    return HCDevice(Mock(), {"name": "TestHob", "features": {"39": {"name": BT_START, **feature}}})
+
+
+def description_change(device, change):
+    """Deliver a /ro/descriptionChange NOTIFY for uid 39 to the device."""
+    msg = {
+        "sID": 1,
+        "msgID": 2,
+        "resource": "/ro/descriptionChange",
+        "version": 1,
+        "action": "NOTIFY",
+        "data": [{"uid": 39, "parentUID": 261, **change}],
+    }
+    device.handle_message(json.dumps(msg))
+
+
+class TestAvailability:
+    """HCDevice.availability() returns the availability level from the access and the
+    available flag in devices.json or in the last description change."""
+
+    @pytest.mark.parametrize(
+        "devices_json_access, change_access, level",
+        [
+            ("none", "WRITEONLY", "writable"),
+            ("read", "READWRITE", "writable"),
+            ("writeOnly", "NONE", "available"),
+            ("readWrite", "READ", "available"),
+        ],
+    )
+    def test_level_follows_description_change_access(
+        self, devices_json_access, change_access, level
+    ):
+        device = make_feature_device({"access": devices_json_access, "available": "true"})
+
+        description_change(device, {"access": change_access})
+
+        assert device.availability() == {BT_START: level}
+
+    def test_devices_json_access_applies_until_a_change(self):
+        """The hob does not report uid 39 at connect, so devices.json gives its level."""
+        device = make_feature_device({"access": "none", "available": "true"})
+
+        assert device.availability() == {BT_START: "available"}
+
+    def test_unavailable_in_devices_json(self):
+        device = make_feature_device({"access": "writeOnly", "available": "false"})
+
+        assert device.availability() == {BT_START: "unavailable"}
+
+    def test_unavailable_in_description_change(self):
+        device = make_feature_device({"access": "writeOnly", "available": "true"})
+
+        description_change(device, {"available": False})
+
+        assert device.availability() == {BT_START: "unavailable"}
+
+    def test_access_change_keeps_unavailable(self):
+        """The access and the available flag change in separate description changes."""
+        device = make_feature_device({"access": "none", "available": "false"})
+
+        description_change(device, {"access": "WRITEONLY"})
+
+        assert device.availability() == {BT_START: "unavailable"}
+
+    def test_available_in_description_change(self):
+        device = make_feature_device({"access": "writeOnly", "available": "false"})
+
+        description_change(device, {"available": True})
+
+        assert device.availability() == {BT_START: "writable"}
+
+    def test_change_for_unknown_uid_is_not_reported(self):
+        """The device can change uids that the description does not name."""
+        device = make_feature_device({"access": "none", "available": "true"})
+        msg = {
+            "sID": 1,
+            "msgID": 2,
+            "resource": "/ro/descriptionChange",
+            "version": 1,
+            "action": "NOTIFY",
+            "data": [{"uid": 99999, "parentUID": 261, "access": "READ"}],
+        }
+
+        device.handle_message(json.dumps(msg))
+
+        assert "99999" in device.features
+        assert device.availability() == {BT_START: "available"}

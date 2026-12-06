@@ -501,6 +501,34 @@ passing `--ha-discovery` on the commandline, `hcpy` will publish
 [HA discovery messages](https://www.home-assistant.io/integrations/mqtt/#mqtt-discovery)
 for each recognised property of your devices.
 
+### Entity availability
+
+The device changes the access and the `available` flag of features with
+description changes (`/ro/descriptionChange` and `/ro/allDescriptionChanges`).
+For example, a hob accepts `BSH.Common.Command.StartBluetoothPresenceDetection`
+only while it is on. `hcpy` publishes a retained availability level for each
+feature to `homeconnect/[devicename]/availability/[feature]`:
+
+- `unavailable`: the `available` flag of the feature is false.
+- `writable`: the access is `readWrite` or `writeOnly`.
+- `available`: all other cases.
+
+A write-only feature has no value to read: a command (a feature whose name
+contains `.Command.`) or a feature whose access is `writeOnly`. HA shows the
+entities of write-only features, and buttons, as available only at `writable`.
+All other entities show a value, and HA shows them as available at `available`
+and `writable`. For example, a hob reports `PowerState` "On" with read access,
+and the switch shows "On".
+
+`hcpy` sends each write to the device whatever the availability level is. When
+the device refuses a write, the state does not change, and the HA toggle returns
+to the real state.
+
+The access of a command at discovery is often `none`, so discovery gives a
+command the component of a `writeOnly` feature: a boolean command is a button.
+Discovery removes the entities of other components that earlier versions
+published for a command.
+
 ### Duration semantics (SECONDS, not minutes)
 
 `BSH.Common.Option.Duration` and the `*ProgramTime` options

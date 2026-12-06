@@ -4,6 +4,8 @@ from unittest.mock import mock_open, patch
 import pytest
 
 from HADiscovery import CONTROL_COMPONENT_TYPES, publish_ha_discovery
+from hc2mqtt import RetainedMessages
+from tests.fake_mqtt import FakeBroker, entity_available
 
 
 class TestHADiscovery:
@@ -766,7 +768,7 @@ class TestHADiscovery:
             topic = args[0]
             if "select/hcpy/test_device_acknowledgeevent" in topic:
                 ack_select = json.loads(args[1])
-            if "abortprogram" in topic:
+            if "button/hcpy/" in topic and "abortprogram" in topic:
                 abort_payloads.append(json.loads(args[1]))
 
         assert ack_select is not None, "Missing single AcknowledgeEvent select"
@@ -797,7 +799,7 @@ class TestHADiscovery:
         # No generic AcknowledgeEvent button with the broken hardcoded true
         for call in calls:
             args = call[0]
-            payload = json.loads(args[1]) if len(args) > 1 else {}
+            payload = json.loads(args[1]) if len(args) > 1 and args[1] else {}
             if isinstance(payload, dict) and payload.get("payload_press"):
                 assert (
                     payload["payload_press"] != '[{"uid":6,"value":true}]'
@@ -1346,6 +1348,285 @@ class TestHADiscovery:
         assert number["device_class"] == "duration"
         assert number["min"] == 0.0
         assert number["max"] == 266400.0
+
+
+MQTT_TOPIC = "test/device/test"
+ONLINE_LWT = {"test/LWT": "online", f"{MQTT_TOPIC}/LWT": "online"}
+LEVELS = ("unavailable", "available", "writable")
+
+
+def discover(features, config, device_state, broker=None):
+    """Publish discovery for a device with features to broker and return the broker."""
+    broker = broker or FakeBroker()
+    store = RetainedMessages(broker).discovery
+    device = {"name": "test_device", "features": features}
+    with patch("builtins.open", mock_open(read_data=json.dumps(config))):
+        publish_ha_discovery("test_config.yaml", device, device_state, store, MQTT_TOPIC, False)
+    return broker
+
+
+def config_topic(component, feature_id):
+    return f"homeassistant/{component}/hcpy/test_device_{feature_id}/config"
+
+
+def available_per_level(config, feature_id):
+    """Return {availability level: whether HA shows the entity as available}."""
+    result = {}
+    for level in LEVELS:
+        broker_retained = dict(ONLINE_LWT)
+        broker_retained[f"{MQTT_TOPIC}/availability/{feature_id}"] = level
+        result[level] = entity_available(config, broker_retained)
+    return result
+
+
+ONLY_WRITABLE = {"unavailable": False, "available": False, "writable": True}
+UNLESS_UNAVAILABLE = {"unavailable": False, "available": True, "writable": True}
+
+
+class TestFeatureAvailability:
+    def test_button_available_only_when_writable(self, sample_discovery_config, device_state):
+        """A button shows no value, so it is useful only while the device accepts a press."""
+        feature = {
+            "name": "BSH.Common.Command.AbortProgram",
+            "access": "writeOnly",
+            "refCID": "01",
+            "refDID": "00",
+        }
+        broker = discover({"512": feature}, sample_discovery_config, device_state)
+
+        feature_id = "bsh_common_command_abortprogram"
+        config = broker.config(config_topic("button", feature_id))
+        assert available_per_level(config, feature_id) == ONLY_WRITABLE
+
+    def test_write_only_feature_available_only_when_writable(
+        self, sample_discovery_config, device_state
+    ):
+        """A writeOnly feature has no value to read, also when its component is not a button."""
+        feature = {
+            "name": "BSH.Common.Setting.TestValue",
+            "access": "writeOnly",
+            "refCID": "11",
+            "refDID": "A0",
+        }
+        broker = discover({"5000": feature}, sample_discovery_config, device_state)
+
+        feature_id = "bsh_common_setting_testvalue"
+        config = broker.config(config_topic("number", feature_id))
+        assert available_per_level(config, feature_id) == ONLY_WRITABLE
+
+    @pytest.mark.parametrize(
+        "component, feature",
+        [
+            (
+                "event",
+                {
+                    "name": "BSH.Common.Event.ProgramFinished",
+                    "access": "read",
+                    "handling": "acknowledge",
+                    "values": {"0": "Off", "1": "Present"},
+                },
+            ),
+            (
+                "sensor",
+                {
+                    "name": "BSH.Common.Option.RemainingProgramTime",
+                    "access": "read",
+                    "refCID": "10",
+                    "refDID": "82",
+                },
+            ),
+            (
+                "binary_sensor",
+                {
+                    "name": "BSH.Common.Status.RemoteControlActive",
+                    "access": "read",
+                    "refCID": "01",
+                    "refDID": "00",
+                },
+            ),
+            (
+                "switch",
+                {
+                    "name": "BSH.Common.Setting.ChildLock",
+                    "access": "readWrite",
+                    "refCID": "01",
+                    "refDID": "00",
+                },
+            ),
+            (
+                "number",
+                {
+                    "name": "BSH.Common.Option.Duration",
+                    "access": "readWrite",
+                    "refCID": "10",
+                    "refDID": "82",
+                },
+            ),
+            (
+                "select",
+                {
+                    "name": "BSH.Common.Setting.TemperatureUnit",
+                    "access": "readWrite",
+                    "refCID": "03",
+                    "refDID": "80",
+                    "values": {"0": "Celsius", "1": "Fahrenheit"},
+                },
+            ),
+        ],
+    )
+    def test_entity_with_value_available_unless_unavailable(
+        self, component, feature, sample_discovery_config, device_state
+    ):
+        """The hob reports PowerState "On" with read access, so a switch must still show it."""
+        broker = discover({"544": feature}, sample_discovery_config, device_state)
+
+        feature_id = feature["name"].lower().replace(".", "_")
+        config = broker.config(config_topic(component, feature_id))
+        assert available_per_level(config, feature_id) == UNLESS_UNAVAILABLE
+
+    def test_acknowledge_select_available_only_when_writable(
+        self, sample_discovery_config, device_state
+    ):
+        features = {
+            "6": {
+                "name": "BSH.Common.Command.AcknowledgeEvent",
+                "access": "writeOnly",
+                "refCID": "15",
+                "refDID": "81",
+            },
+            "540": {
+                "name": "BSH.Common.Event.ProgramFinished",
+                "access": "read",
+                "handling": "acknowledge",
+                "values": {"0": "Off", "1": "Present"},
+            },
+        }
+        broker = discover(features, sample_discovery_config, device_state)
+
+        config = broker.config(config_topic("select", "acknowledgeevent"))
+        assert available_per_level(config, "bsh_common_command_acknowledgeevent") == ONLY_WRITABLE
+
+    def test_additive_binary_sensor_available_unless_unavailable(
+        self, sample_discovery_config, device_state
+    ):
+        config = sample_discovery_config.copy()
+        config["MAGIC_OVERRIDES"] = {
+            "Cooking.Common.Event.ApplianceModuleError": {"additive_binary_sensor": True}
+        }
+        features = {
+            "53248": {
+                "name": "Cooking.Common.Event.ApplianceModuleError",
+                "access": "read",
+                "handling": "none",
+                "values": {"0": "Off", "1": "Present"},
+            },
+        }
+        broker = discover(features, config, device_state)
+
+        feature_id = "cooking_common_event_appliancemoduleerror"
+        binary = broker.config(config_topic("binary_sensor", f"{feature_id}_active"))
+        assert available_per_level(binary, feature_id) == UNLESS_UNAVAILABLE
+
+    def test_additional_feature_available_without_a_level(
+        self, sample_discovery_config, device_state
+    ):
+        """hc2mqtt publishes availability levels only for device features."""
+        config = sample_discovery_config.copy()
+        config["ADDITIONAL_FEATURES"] = [{"name": "ipV4"}]
+        broker = discover({}, config, device_state)
+
+        assert entity_available(broker.config(config_topic("sensor", "ipv4")), ONLINE_LWT)
+
+
+class TestCommandDiscovery:
+    FEATURE_ID = "bsh_common_command_startbluetoothpresencedetection"
+
+    def bt_start(self, access):
+        return {
+            "39": {
+                "name": "BSH.Common.Command.StartBluetoothPresenceDetection",
+                "access": access,
+                "available": "true",
+                "refCID": "01",
+                "refDID": "00",
+            }
+        }
+
+    @pytest.mark.parametrize("access", ["none", "read", "readWrite", "writeOnly"])
+    def test_command_is_button_for_all_access(self, access, sample_discovery_config, device_state):
+        """A description change can change the access of a command, so discovery ignores it."""
+        broker = discover(self.bt_start(access), sample_discovery_config, device_state)
+
+        config = broker.config(config_topic("button", self.FEATURE_ID))
+        assert config["command_topic"] == f"{MQTT_TOPIC}/set"
+        assert config["payload_press"] == '[{"uid":39,"value":true}]'
+
+    def test_command_removes_old_entities(self, sample_discovery_config, device_state):
+        """Earlier versions gave a command the component of its access at discovery."""
+        old = FakeBroker(
+            {
+                config_topic("binary_sensor", self.FEATURE_ID): "{}",
+                config_topic("sensor", self.FEATURE_ID): "{}",
+                config_topic("switch", self.FEATURE_ID): "{}",
+            }
+        )
+
+        broker = discover(self.bt_start("none"), sample_discovery_config, device_state, old)
+
+        topics = [t for t in broker.retained if t.endswith(f"_{self.FEATURE_ID}/config")]
+        assert topics == [config_topic("button", self.FEATURE_ID)]
+
+    def test_command_with_value_is_not_a_button(self, sample_discovery_config, device_state):
+        """SetWaterHardness takes a value, so a press with true is not a valid write."""
+        features = {
+            "556": {
+                "name": "BSH.Common.Command.SetWaterHardness",
+                "access": "writeOnly",
+                "refCID": "18",
+                "refDID": "81",
+            },
+        }
+        sensor = config_topic("sensor", "bsh_common_command_setwaterhardness")
+
+        broker = discover(features, sample_discovery_config, device_state)
+
+        assert sensor in broker.retained
+        assert config_topic("button", "bsh_common_command_setwaterhardness") not in broker.retained
+
+    def test_command_entity_available_only_when_writable(
+        self, sample_discovery_config, device_state
+    ):
+        """A command has no value to read, also when its entity is not a button."""
+        features = {
+            "556": {
+                "name": "BSH.Common.Command.SetWaterHardness",
+                "access": "writeOnly",
+                "refCID": "18",
+                "refDID": "81",
+            },
+        }
+        broker = discover(features, sample_discovery_config, device_state)
+
+        feature_id = "bsh_common_command_setwaterhardness"
+        config = broker.config(config_topic("sensor", feature_id))
+        assert available_per_level(config, feature_id) == ONLY_WRITABLE
+
+    def test_non_command_keeps_other_entities(self, sample_discovery_config, device_state):
+        features = {
+            "524": {
+                "name": "BSH.Common.Setting.ChildLock",
+                "access": "none",
+                "refCID": "01",
+                "refDID": "00",
+            },
+        }
+        sensor = config_topic("sensor", "bsh_common_setting_childlock")
+        old = FakeBroker({sensor: "{}"})
+
+        broker = discover(features, sample_discovery_config, device_state, old)
+
+        assert config_topic("binary_sensor", "bsh_common_setting_childlock") in broker.retained
+        assert sensor in broker.retained
 
 
 if __name__ == "__main__":

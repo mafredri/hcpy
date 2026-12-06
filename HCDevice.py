@@ -49,7 +49,20 @@ from base64 import urlsafe_b64encode as base64url_encode
 
 from Crypto.Random import get_random_bytes
 
-from utils import now
+from utils import AVAILABLE, UNAVAILABLE, WRITABLE, now
+
+
+def feature_availability(feature):
+    """Return the availability level of a feature: UNAVAILABLE, AVAILABLE or WRITABLE.
+
+    devices.json gives the available flag as the string "true" or "false". A
+    description change gives it as a boolean.
+    """
+    if str(feature.get("available", True)).lower() == "false":
+        return UNAVAILABLE
+    if feature.get("access", "").lower() in ("readwrite", "writeonly"):
+        return WRITABLE
+    return AVAILABLE
 
 
 class HCDevice:
@@ -207,6 +220,15 @@ class HCDevice:
                             " valid for this device."
                         )
         return data_array
+
+    def availability(self):
+        """Return {feature name: feature_availability(feature)} for named features."""
+        with self.features_lock:
+            return {
+                feature["name"]: feature_availability(feature)
+                for feature in self.features.values()
+                if "name" in feature
+            }
 
     # Test the feature of an appliance agains a data object
     def test_feature(self, data_array):

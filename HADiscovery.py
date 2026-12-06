@@ -2,9 +2,25 @@ import json
 
 import yaml
 
-from utils import clean_international_text, now
+from utils import AVAILABLE, WRITABLE, availability_topic, clean_international_text, now
 
 CONTROL_COMPONENT_TYPES = ["switch", "number", "light", "button", "select"]
+
+# The components that the access rules below can give a feature.
+ACCESS_COMPONENT_TYPES = ["binary_sensor", "sensor", "switch", "number", "button", "select"]
+
+
+def feature_availability_entry(mqtt_topic, feature_name, write_only):
+    """Return an HA availability entry for the availability level of a feature.
+
+    write_only is True for a feature that has no value to read. Then the entry gives
+    "online" only at availability level writable, while the device accepts writes. Other
+    entities show a value, so the entry gives "online" at availability levels available and
+    writable.
+    """
+    online = (WRITABLE,) if write_only else (AVAILABLE, WRITABLE)
+    template = f"{{{{ 'online' if value in {online!r} else 'offline' }}}}"
+    return {"topic": availability_topic(mqtt_topic, feature_name), "value_template": template}
 
 
 def publish_ha_discovery(
@@ -156,6 +172,13 @@ def publish_ha_discovery(
         refDID = feature.get("refDID", None)
         handling = feature.get("handling", None)
         access = feature.get("access", "").lower()
+        # Names that contain ".Command." are the <command> elements of the device
+        # description. A description change can change the access of a command, and the
+        # access at discovery is often the access in devices.json, "none". Discovery
+        # treats a command as writeOnly, so its data type alone gives its component.
+        is_command = ".Command." in name
+        if is_command:
+            access = "writeonly"
         value = feature.get("value", None)
         values = feature.get("values", None)
         state_topic = f"{mqtt_topic}/state/{feature_id}"
@@ -220,6 +243,7 @@ def publish_ha_discovery(
                     "availability": [
                         {"topic": f"{base_topic}/LWT"},
                         {"topic": f"{mqtt_topic}/LWT"},
+                        feature_availability_entry(mqtt_topic, name, True),
                     ],
                     "unique_id": f"{device_ident}_acknowledgeevent",
                     "enabled_by_default": True,
@@ -429,6 +453,13 @@ def publish_ha_discovery(
                 )
                 discovery_payload["command_topic"] = f"{mqtt_topic}/set"
 
+        if uid is not None:
+            # An override can make any feature a button, and a button has no value to read.
+            write_only = access == "writeonly" or component_type == "button"
+            discovery_payload["availability"] = discovery_payload["availability"] + [
+                feature_availability_entry(mqtt_topic, name, write_only)
+            ]
+
         if component_type in CONTROL_COMPONENT_TYPES:
             if local_control_lockout:
                 discovery_payload["availability"] = discovery_payload["availability"] + [
@@ -465,6 +496,17 @@ def publish_ha_discovery(
 
         store.publish(discovery_topic, json.dumps(discovery_payload))
 
+        # Earlier hcpy versions gave a command the component of its access at
+        # discovery. An empty retained config makes HA remove such an entity.
+        if is_command:
+            for old_type in ACCESS_COMPONENT_TYPES:
+                if old_type == component_type:
+                    continue
+                old_topic = clean_international_text(
+                    f"{HA_DISCOVERY_PREFIX}/{old_type}/hcpy/{device_ident}_{feature_id}/config"
+                )
+                store.publish(old_topic, "")
+
         # Additive binary_sensor: mirror an event feature (Present -> ON,
         # Off -> OFF) as a binary_sensor WITHOUT replacing the event entity.
         if additive_binary and is_event_feature:
@@ -481,6 +523,10 @@ def publish_ha_discovery(
                 "enabled_by_default": not disabled,
                 "default_entity_id": f"binary_sensor.{device_ident}_{feature_id}_active",
             }
+            if uid is not None:
+                binary_payload["availability"] = binary_payload["availability"] + [
+                    feature_availability_entry(mqtt_topic, name, False)
+                ]
             if overrides:
                 for k, v in overrides.items():
                     if k in (

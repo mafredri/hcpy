@@ -15,7 +15,7 @@ import paho.mqtt.client as mqtt
 from HADiscovery import publish_ha_discovery
 from HCDevice import HCDevice
 from HCSocket import HCSocket
-from utils import clean_international_text, now
+from utils import availability_topic, clean_international_text, now
 
 
 def hcprint(*args):
@@ -52,8 +52,8 @@ class RetainedTopics:
 
 
 class RetainedMessages:
-    """The retained messages of one device: the device LWT, the HA discovery configs and the
-    state values. The three RetainedTopics share one lock.
+    """The retained messages of one device: the device LWT, the HA discovery configs, the
+    state values and the availability levels. The four RetainedTopics share one lock.
 
     The publishes use QoS 0. paho drops a QoS 0 publish while MQTT is disconnected, and a
     publish that it queued for a connection that drops. on_connect calls republish() after
@@ -67,6 +67,7 @@ class RetainedMessages:
         self.lwt = RetainedTopics(client, lock)
         self.discovery = RetainedTopics(client, lock)
         self.state = RetainedTopics(client, lock)
+        self.availability = RetainedTopics(client, lock)
 
     def publish_event(self, topic, payload):
         """Publish an event retained, and do not store it.
@@ -78,7 +79,7 @@ class RetainedMessages:
         self._client.publish(topic, payload, retain=True)
 
     def republish(self):
-        for topics in (self.lwt, self.discovery, self.state):
+        for topics in (self.lwt, self.discovery, self.state, self.availability):
             topics.republish()
 
 
@@ -129,6 +130,15 @@ def handle_device_message(msg, mydevice, retained, mqtt_topic, name, debug=False
             hcprint(name, f"publishing {len(changed)} changed keys: {json.dumps(changed)}")
         for topic, payload in changed.items():
             retained.state.publish(topic, payload)
+
+
+def publish_availability(mydevice, retained, mqtt_topic):
+    """Publish the availability level of each feature that differs from the stored one."""
+    for key, level in mydevice.availability().items():
+        topic = availability_topic(mqtt_topic, key)
+        # Only the thread of the device changes retained, so this read needs no lock.
+        if retained.availability.get(topic) != level:
+            retained.availability.publish(topic, level)
 
 
 @click.command()
@@ -342,6 +352,7 @@ def client_connect(
         nonlocal discovery_published
         try:
             handle_device_message(msg, mydevice, retained, mqtt_topic, name, debug)
+            publish_availability(mydevice, retained, mqtt_topic)
             # Wait until /ci/info or /iz/info has been processed so discovery
             # has access to MAC, firmware, etc.
             device_info_ready = "mac" in mydevice.state or "swVersion" in mydevice.state

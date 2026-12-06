@@ -1,8 +1,12 @@
-"""MQTT stand-ins for tests: a paho client stand-in and a minimal MQTT server."""
+"""MQTT stand-ins for tests: a paho client stand-in and a minimal MQTT server. Also the Home
+Assistant availability check."""
 
+import json
 import socket
 import struct
 import threading
+
+import jinja2
 
 
 class FakeBroker:
@@ -34,6 +38,10 @@ class FakeBroker:
                 self.retained.pop(topic, None)
             else:
                 self.retained[topic] = payload
+
+    def config(self, topic):
+        """Return the retained discovery config on topic as a dict."""
+        return json.loads(self.retained[topic])
 
     def reconnect(self):
         self.connected = True
@@ -125,3 +133,27 @@ class MqttServer:
             elif packet_type == 8:  # SUBSCRIBE
                 self.subscribes += 1
             self._changed.notify_all()
+
+
+def entity_available(config, broker_retained):
+    """Return True if HA shows the entity of a discovery config as available.
+
+    HA marks an entity with availability_mode "all" available only when each
+    availability topic has a payload that matches payload_available, after the
+    entry's value_template is applied. HA ignores a payload that matches neither
+    payload_available nor payload_not_available, so such a payload fails the test.
+    """
+    assert config.get("availability_mode") == "all"
+    available = True
+    for entry in config["availability"]:
+        payload = broker_retained.get(entry["topic"])
+        if payload is None:
+            available = False
+            continue
+        if "value_template" in entry:
+            payload = jinja2.Template(entry["value_template"]).render(value=payload)
+        online = entry.get("payload_available", "online")
+        offline = entry.get("payload_not_available", "offline")
+        assert payload in (online, offline), f"HA ignores {payload!r} on {entry['topic']}"
+        available = available and payload == online
+    return available

@@ -10,3 +10,4 @@ requests
 sslpsk; python_version < '3.13'
 pyyaml
 pytest
+jinja2

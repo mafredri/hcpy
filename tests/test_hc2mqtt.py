@@ -12,8 +12,15 @@ from unittest.mock import Mock, patch
 import paho.mqtt.client as mqtt
 import pytest
 
-from hc2mqtt import RetainedMessages, client_connect, handle_device_message, hc2mqtt
-from tests.fake_mqtt import FakeBroker, MqttServer
+from hc2mqtt import (
+    RetainedMessages,
+    client_connect,
+    handle_device_message,
+    hc2mqtt,
+    publish_availability,
+)
+from HCDevice import HCDevice
+from tests.fake_mqtt import FakeBroker, MqttServer, entity_available
 
 
 def make_device(state=None):
@@ -227,6 +234,7 @@ class TestClientConnectDiscovery:
         """Create an HCDevice mock that delivers messages via run_forever."""
         dev = Mock()
         dev.state = {}
+        dev.availability.return_value = {}
 
         def run_forever(on_message, on_open, on_close):
             for msg in messages:
@@ -557,6 +565,8 @@ class Hcpy:
         self.shutdown.is_set.return_value = False
         self.started = []
         self.MockDevice = None
+        # {feature name: availability level} that HCDevice.availability() returns at each message.
+        self.levels = {}
 
     def record_thread(self, target, args=(), daemon=None):
         thread = Mock()
@@ -607,6 +617,7 @@ class Hcpy:
         def make_device(script, last):
             device = Mock()
             device.state = {}
+            device.availability.side_effect = lambda: dict(self.levels)
 
             def run_forever(on_message, on_open, on_close):
                 on_open(Mock())
@@ -663,6 +674,37 @@ class TestMqttRepublish:
         hcpy.run(connection)
 
         assert hcpy.broker.retained[DOOR_TOPIC] == "Open"
+
+    def test_level_changed_while_mqtt_down_published_on_connect(self, hcpy):
+        def connection(send):
+            hcpy.levels[BT_START] = "available"
+            send({"BSH.Common.Status.DoorState": "Closed"})
+            hcpy.broker.connected = False
+            # A description change that changes only the access gives no state value.
+            hcpy.levels[BT_START] = "writable"
+            send({})
+            assert hcpy.broker.retained[BT_START_TOPIC] == "available"
+            hcpy.mqtt_connect()
+
+        hcpy.run(connection)
+
+        assert hcpy.broker.retained[BT_START_TOPIC] == "writable"
+
+    def test_level_of_previous_websocket_connection_published_on_connect(self, hcpy):
+        def first(send):
+            hcpy.levels[BT_START] = "writable"
+            send({})
+
+        def second(send):
+            # No message of this connection arrived yet. The broker restarts without
+            # persistence.
+            hcpy.broker.connected = False
+            hcpy.broker.retained.clear()
+            hcpy.mqtt_connect()
+
+        hcpy.run(first, second)
+
+        assert hcpy.broker.retained[BT_START_TOPIC] == "writable"
 
     def test_event_not_published_again_on_connect(self, hcpy):
         """A republish of an event would run the HA automations of the event again."""
@@ -893,6 +935,7 @@ class TestMqttSocketWrites:
 
         device = Mock()
         device.state = {}
+        device.availability.return_value = {}
         device.run_forever = run_forever
         with ExitStack() as stack:
             stack.enter_context(patch.object(socket, "create_connection", create_connection))
@@ -981,3 +1024,151 @@ class TestProcessExit:
             self.stop(process, server)
 
         assert returncode == 128 + signal.SIGTERM
+
+
+BT_START = "BSH.Common.Command.StartBluetoothPresenceDetection"
+BT_START_TOPIC = f"{TOPIC}/availability/bsh_common_command_startbluetoothpresencedetection"
+BT_START_FEATURE = {
+    "name": BT_START,
+    "access": "none",
+    "available": "true",
+    "refCID": "01",
+    "refDID": "00",
+}
+
+
+def hob_message(resource, data, action="NOTIFY"):
+    """Return a raw websocket message in the format the hob sends."""
+    return json.dumps(
+        {"sID": 1, "msgID": 2, "resource": resource, "version": 1, "action": action, "data": data}
+    )
+
+
+def writeonly_change():
+    return hob_message(
+        "/ro/descriptionChange",
+        [{"uid": 39, "parentUID": 261, "access": "WRITEONLY", "value": False}],
+    )
+
+
+def none_change():
+    return hob_message("/ro/descriptionChange", [{"uid": 39, "parentUID": 261, "access": "NONE"}])
+
+
+def make_hob():
+    return HCDevice(Mock(), {"name": NAME, "features": {"39": dict(BT_START_FEATURE)}})
+
+
+class TestPublishAvailability:
+    def test_level_published_retained(self):
+        broker = FakeBroker()
+
+        publish_availability(make_hob(), RetainedMessages(broker), TOPIC)
+
+        assert broker.retained == {BT_START_TOPIC: "available"}
+
+    def test_level_change_published(self):
+        broker = FakeBroker()
+        hob = make_hob()
+        retained = RetainedMessages(broker)
+        publish_availability(hob, retained, TOPIC)
+
+        hob.handle_message(writeonly_change())
+        publish_availability(hob, retained, TOPIC)
+
+        assert broker.published == [(BT_START_TOPIC, "available"), (BT_START_TOPIC, "writable")]
+
+    def test_unchanged_level_not_republished(self):
+        broker = FakeBroker()
+        hob = make_hob()
+        retained = RetainedMessages(broker)
+        publish_availability(hob, retained, TOPIC)
+
+        publish_availability(hob, retained, TOPIC)
+
+        assert broker.published == [(BT_START_TOPIC, "available")]
+
+
+def hob_info():
+    return hob_message(
+        "/iz/info", [{"mac": "AA-BB-CC-DD-EE-FF", "swVersion": "1.0.0"}], "RESPONSE"
+    )
+
+
+def run_client_connect(MockSocket, broker, connections, tmp_path, after_message=None):
+    """Run client_connect with a real HCDevice, one websocket per item of connections.
+
+    Each item is the list of raw messages that the websocket delivers.
+    """
+    config = tmp_path / "discovery.yaml"
+    config.write_text("HA_DISCOVERY_PREFIX: homeassistant\n")
+
+    def make_ws(messages):
+        ws = Mock()
+
+        def run_forever(on_message, on_open, on_close, on_error):
+            on_open(ws)
+            for raw in messages:
+                on_message(ws, raw)
+                if after_message:
+                    after_message()
+
+        ws.run_forever = run_forever
+        return ws
+
+    MockSocket.side_effect = [make_ws(m) for m in connections] + [SystemExit]
+    device = {"host": "h", "name": NAME, "key": "k", "features": {"39": dict(BT_START_FEATURE)}}
+    with pytest.raises(SystemExit):
+        client_connect(
+            RetainedMessages(broker),
+            device,
+            TOPIC,
+            "",
+            False,
+            ha_discovery=True,
+            discovery_file=str(config),
+        )
+
+
+@patch("hc2mqtt.time")
+@patch("hc2mqtt.HCSocket")
+@patch("hc2mqtt.hcprint")
+@patch("HCDevice.HCDevice.print")
+class TestClientConnectAvailability:
+    """client_connect with a real HCDevice and real discovery, checked as HA sees it."""
+
+    BUTTON = (
+        "homeassistant/button/hcpy/"
+        f"{NAME}_bsh_common_command_startbluetoothpresencedetection/config"
+    )
+
+    def test_button_available_only_while_hob_accepts_press(
+        self, _dev_print, _print, MockSocket, _time, tmp_path
+    ):
+        broker = FakeBroker({"homeconnect/LWT": "online"})
+        seen = []
+
+        def after_message():
+            if self.BUTTON in broker.retained:
+                seen.append(entity_available(broker.config(self.BUTTON), broker.retained))
+            else:
+                seen.append(None)
+
+        messages = [hob_info(), writeonly_change(), none_change()]
+        run_client_connect(MockSocket, broker, [messages], tmp_path, after_message)
+
+        # The hob is off at connect, then powers on, then runs a presence session.
+        assert seen == [False, True, False]
+
+    def test_level_not_published_again_after_websocket_reconnect(
+        self, _dev_print, _print, MockSocket, _time, tmp_path
+    ):
+        """The features dict keeps the access of the last description change."""
+        broker = FakeBroker({"homeconnect/LWT": "online"})
+
+        run_client_connect(
+            MockSocket, broker, [[hob_info(), writeonly_change()], [hob_info()]], tmp_path
+        )
+
+        levels = [payload for topic, payload in broker.published if topic == BT_START_TOPIC]
+        assert levels == ["available", "writable"]
