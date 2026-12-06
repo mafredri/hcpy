@@ -516,23 +516,53 @@ is off and during a presence session. A press at access `none` gets a 400.
 - `available`: all other cases.
 
 A write-only feature has no value to read: a command (a feature whose name
-contains `.Command.`) or a feature whose access is `writeOnly`. HA shows the
-entities of write-only features, and buttons, as available only at `writable`.
-All other entities show a value, and HA shows them as available at `available`
-and `writable`. For example, a hob reports `PowerState` "On" with read access,
-and the switch shows "On".
+contains `.Command.`) or a feature whose access in `devices.json` is `writeOnly`.
+HA shows the entities of write-only features, and buttons, as available only at
+`writable`. All other entities show a value, and HA shows them as available at
+`available` and `writable`. For example, a hob reports `PowerState` "On" with
+read access, and the switch shows "On".
 
 `hcpy` sends each write to the device whatever the availability level is. When
 the device refuses a write, the state does not change, and the HA toggle returns
 to the real state.
 
-The access of a command at discovery is often `none`, so discovery gives a
-command the component of a `writeOnly` feature with the same data type. Only a
-boolean command is a button. A command with another data type gets the
-component of its data type. For example,
-`BSH.Common.Command.SetWaterHardness` (refCID 18, refDID 81) is a sensor. A
-`MAGIC_OVERRIDES` entry sets the component of a feature. Discovery removes the
-entities of other components that earlier versions published for a command.
+On each connection, `hcpy` publishes the availability levels and the discovery
+messages after the device has answered each request that `hcpy` sends at the
+start of the connection: `/iz/info`, or `/ci/authentication` and `/ci/info`,
+then `/ni/info` if the device offers it, `/ro/allMandatoryValues` and
+`/ro/allDescriptionChanges`. The answer to `/ro/allDescriptionChanges` gives the
+current access, and the info answer gives the device data for the HA device
+registry. An answer with an error code also counts. After an error answer to
+`/ro/allDescriptionChanges`, `hcpy` uses the access in `devices.json` or in a
+description change of an earlier connection. After an error answer to the info
+request, the device data in the discovery messages has no MAC address, versions
+or serial number. If the device does not answer a request, `hcpy` publishes no
+availability levels and no discovery messages on that connection.
+
+### Components
+
+A feature that has had `readWrite` or `writeOnly` access, in `devices.json` or
+in a description change, keeps the component of a writable feature from then
+on. For example, a hob reports `PowerState` with read access while it is on,
+and the switch stays a switch. When a feature becomes writable for the first
+time, discovery publishes its control and removes the entity that it had
+before.
+
+`hcpy` keeps the names of these features in `seen_writable.json`, in the
+directory of `devices.json` (`/config` in the HA add-on). The file has the format
+`{"<device name>": ["<feature name>", ...]}`. If the file is missing or cannot
+be read, `hcpy` starts with no names and replaces the file when it adds a name.
+If `hcpy` cannot write the file, it keeps the names in memory until it stops.
+
+A boolean command (a feature whose name contains `.Command.`) is a button. A
+boolean feature whose access in `devices.json` is `writeOnly` is also a button.
+All other writable boolean features are switches. The access in a description
+change does not change a switch into a button or a button into a switch.
+A command with another data type gets the component of its data type. For
+example, `BSH.Common.Command.SetWaterHardness` (refCID 18, refDID 81) is a
+sensor. A `MAGIC_OVERRIDES` entry sets the component of a feature. Discovery
+removes the entities of other components that earlier versions published for a
+command.
 
 ### Duration semantics (SECONDS, not minutes)
 

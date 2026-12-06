@@ -31,6 +31,8 @@ class TestHADiscovery:
         for call in calls:
             args = call[0]  # positional arguments
             payload = args[1]
+            if not payload:  # An empty config removes an entity.
+                continue
             payload_data = json.loads(payload)
             # Check device info
             assert payload_data["device"]["identifiers"] == ["test_oven"]
@@ -63,6 +65,8 @@ class TestHADiscovery:
             args = call[0]
             topic = args[0]
             payload = args[1]
+            if not payload:  # An empty config removes an entity.
+                continue
 
             if "binary_sensor" in topic:
                 binary_sensor_found = True
@@ -90,6 +94,8 @@ class TestHADiscovery:
         for call in calls:
             args = call[0]
             payload = args[1]
+            if not payload:  # An empty config removes an entity.
+                continue
             payload_data = json.loads(payload)
             if payload_data.get("device_class") == "temperature":
                 temp_sensor_found = True
@@ -116,6 +122,8 @@ class TestHADiscovery:
         for call in calls:
             args = call[0]
             payload = args[1]
+            if not payload:  # An empty config removes an entity.
+                continue
             payload_data = json.loads(payload)
             if payload_data.get("device_class") == "duration":
                 duration_sensor_found = True
@@ -360,6 +368,8 @@ class TestHADiscovery:
             args = call[0]
             topic = args[0]
             payload = args[1]
+            if not payload:  # An empty config removes an entity.
+                continue
             payload_data = json.loads(payload)
             if "sensor" in topic and "event" in payload_data.get("state_topic", ""):
                 event_sensor_found = True
@@ -385,6 +395,8 @@ class TestHADiscovery:
         for call in calls:
             args = call[0]
             payload = args[1]
+            if not payload:  # An empty config removes an entity.
+                continue
             payload_data = json.loads(payload)
             assert (
                 "ProgramGroup" not in payload_data["name"]
@@ -408,6 +420,8 @@ class TestHADiscovery:
         for call in calls:
             args = call[0]
             payload = args[1]
+            if not payload:  # An empty config removes an entity.
+                continue
             payload_data = json.loads(payload)
             if "WiFiSignalStrength" in payload_data.get("name", ""):
                 wifi_sensor_found = True
@@ -444,6 +458,8 @@ class TestHADiscovery:
         for call in calls:
             args = call[0]
             payload = args[1]
+            if not payload:  # An empty config removes an entity.
+                continue
             payload_data = json.loads(payload)
             if payload_data.get("name") == "Power State Override":
                 override_found = True
@@ -476,6 +492,8 @@ class TestHADiscovery:
         for call in calls:
             args = call[0]
             payload = args[1]
+            if not payload:  # An empty config removes an entity.
+                continue
             payload_data = json.loads(payload)
             if payload_data.get("name") == "TestFeature":
                 break
@@ -501,6 +519,8 @@ class TestHADiscovery:
         for call in calls:
             args = call[0]
             payload = args[1]
+            if not payload:  # An empty config removes an entity.
+                continue
             payload_data = json.loads(payload)
             # Check for any controllable feature (switch, number, etc.)
             if payload_data.get("name") in ["ChildLock", "SetpointTemperature", "Duration"]:
@@ -668,6 +688,8 @@ class TestHADiscovery:
         for call in calls:
             args = call[0]
             payload = args[1]
+            if not payload:  # An empty config removes an entity.
+                continue
             payload_data = json.loads(payload)
             feature_names.append(payload_data["name"])
 
@@ -891,6 +913,8 @@ class TestHADiscovery:
         for call in calls:
             args = call[0]
             payload = args[1]
+            if not payload:  # An empty config removes an entity.
+                continue
             payload_data = json.loads(payload)
             unique_id = payload_data["unique_id"]
             entity_id = payload_data["default_entity_id"]  # option_id deprecated in HA 2025.10.1
@@ -1355,13 +1379,24 @@ ONLINE_LWT = {"test/LWT": "online", f"{MQTT_TOPIC}/LWT": "online"}
 LEVELS = ("unavailable", "available", "writable")
 
 
-def discover(features, config, device_state, broker=None):
-    """Publish discovery for a device with features to broker and return the broker."""
+def discover(features, config, device_state, broker=None, write_only_names=frozenset()):
+    """Publish discovery for a device with features to broker and return the broker.
+
+    write_only_names: the features whose access in devices.json is writeOnly.
+    """
     broker = broker or FakeBroker()
     store = RetainedMessages(broker).discovery
     device = {"name": "test_device", "features": features}
     with patch("builtins.open", mock_open(read_data=json.dumps(config))):
-        publish_ha_discovery("test_config.yaml", device, device_state, store, MQTT_TOPIC, False)
+        publish_ha_discovery(
+            "test_config.yaml",
+            device,
+            device_state,
+            store,
+            MQTT_TOPIC,
+            False,
+            write_only_names=write_only_names,
+        )
     return broker
 
 
@@ -1414,7 +1449,12 @@ class TestFeatureAvailability:
             "refCID": "11",
             "refDID": "A0",
         }
-        broker = discover({"5000": feature}, sample_discovery_config, device_state)
+        broker = discover(
+            {"5000": feature},
+            sample_discovery_config,
+            device_state,
+            write_only_names={"BSH.Common.Setting.TestValue"},
+        )
 
         feature_id = "bsh_common_setting_testvalue"
         config = broker.config(config_topic("number", feature_id))
@@ -1639,6 +1679,23 @@ class TestCommandDiscovery:
         feature_id = "bsh_common_command_setwaterhardness"
         config = broker.config(config_topic("sensor", feature_id))
         assert available_per_level(config, feature_id) == ONLY_WRITABLE
+
+    def test_writeonly_change_boolean_is_switch(self, sample_discovery_config, device_state):
+        """write_only_names does not name the feature, so writeOnly access from a description
+        change does not make a button."""
+        features = {
+            "524": {
+                "name": "BSH.Common.Setting.ChildLock",
+                "access": "writeOnly",
+                "refCID": "01",
+                "refDID": "00",
+            },
+        }
+
+        broker = discover(features, sample_discovery_config, device_state)
+
+        assert config_topic("switch", "bsh_common_setting_childlock") in broker.retained
+        assert config_topic("button", "bsh_common_setting_childlock") not in broker.retained
 
     def test_non_command_keeps_other_entities(self, sample_discovery_config, device_state):
         features = {

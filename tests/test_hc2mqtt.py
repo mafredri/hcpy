@@ -1,5 +1,7 @@
+import copy
 import json
 import os
+import queue
 import signal
 import socket
 import subprocess
@@ -14,6 +16,7 @@ import pytest
 
 from hc2mqtt import (
     RetainedMessages,
+    SeenWritable,
     client_connect,
     handle_device_message,
     hc2mqtt,
@@ -235,6 +238,8 @@ class TestClientConnectDiscovery:
         dev = Mock()
         dev.state = {}
         dev.availability.return_value = {}
+        dev.writable_features.return_value = set()
+        dev.reconnect_requests_answered.return_value = True
 
         def run_forever(on_message, on_open, on_close):
             for msg in messages:
@@ -243,56 +248,9 @@ class TestClientConnectDiscovery:
         dev.run_forever = run_forever
         return dev
 
-    def test_regular_state_does_not_trigger(
-        self, _print, mock_discovery, MockDevice, MockSocket, _time
+    def test_not_fired_when_disabled(
+        self, _print, mock_discovery, MockDevice, MockSocket, _time, tmp_path
     ):
-        """Sensor state arrives before /ci/info or /iz/info. Discovery must wait."""
-        client = make_client()
-        MockDevice.return_value = self._make_device(
-            [
-                {"BSH.Common.Status.DoorState": "Closed"},
-            ]
-        )
-        MockSocket.side_effect = [Mock(), SystemExit]
-
-        with pytest.raises(SystemExit):
-            client_connect(
-                RetainedMessages(client),
-                self.DEVICE,
-                TOPIC,
-                "",
-                False,
-                ha_discovery=True,
-                discovery_file="d",
-                events_as_sensors=False,
-            )
-
-        assert client.publish.call_count >= 1  # State was published.
-        mock_discovery.assert_not_called()
-
-    def test_fires_on_device_info(self, _print, mock_discovery, MockDevice, MockSocket, _time):
-        MockDevice.return_value = self._make_device(
-            [
-                {"mac": "AA-BB-CC-DD-EE-FF", "swVersion": "1.0.0"},
-            ]
-        )
-        MockSocket.side_effect = [Mock(), SystemExit]
-
-        with pytest.raises(SystemExit):
-            client_connect(
-                RetainedMessages(make_client()),
-                self.DEVICE,
-                TOPIC,
-                "",
-                False,
-                ha_discovery=True,
-                discovery_file="d",
-                events_as_sensors=False,
-            )
-
-        assert mock_discovery.call_count == 1
-
-    def test_not_fired_when_disabled(self, _print, mock_discovery, MockDevice, MockSocket, _time):
         client = make_client()
         MockDevice.return_value = self._make_device(
             [
@@ -308,6 +266,7 @@ class TestClientConnectDiscovery:
                 TOPIC,
                 "",
                 False,
+                SeenWritable(str(tmp_path / "seen_writable.json")),
                 ha_discovery=False,
                 discovery_file="d",
                 events_as_sensors=False,
@@ -317,7 +276,7 @@ class TestClientConnectDiscovery:
         mock_discovery.assert_not_called()
 
     def test_fires_once_per_connection(
-        self, _print, mock_discovery, MockDevice, MockSocket, _time
+        self, _print, mock_discovery, MockDevice, MockSocket, _time, tmp_path
     ):
         client = make_client()
         MockDevice.return_value = self._make_device(
@@ -335,6 +294,7 @@ class TestClientConnectDiscovery:
                 TOPIC,
                 "",
                 False,
+                SeenWritable(str(tmp_path / "seen_writable.json")),
                 ha_discovery=True,
                 discovery_file="d",
                 events_as_sensors=False,
@@ -343,7 +303,9 @@ class TestClientConnectDiscovery:
         assert client.publish.call_count >= 2  # Both messages were processed.
         assert mock_discovery.call_count == 1
 
-    def test_refires_after_reconnect(self, _print, mock_discovery, MockDevice, MockSocket, _time):
+    def test_refires_after_reconnect(
+        self, _print, mock_discovery, MockDevice, MockSocket, _time, tmp_path
+    ):
         MockDevice.side_effect = [
             self._make_device([{"mac": "AA-BB-CC-DD-EE-FF", "swVersion": "1.0.0"}]),
             self._make_device([{"mac": "AA-BB-CC-DD-EE-FF", "swVersion": "1.0.0"}]),
@@ -357,6 +319,7 @@ class TestClientConnectDiscovery:
                 TOPIC,
                 "",
                 False,
+                SeenWritable(str(tmp_path / "seen_writable.json")),
                 ha_discovery=True,
                 discovery_file="d",
                 events_as_sensors=False,
@@ -601,9 +564,9 @@ class Hcpy:
         threads, self.started = self.started, []
         return threads
 
-    def run(self, *connections, ha_discovery=False):
+    def run(self, *connections, ha_discovery=False, device=DEVICE):
         """Run hc2mqtt with one device, and run its thread with run_device()."""
-        (device_thread,) = self.start(ha_discovery=ha_discovery)
+        (device_thread,) = self.start(devices=(device,), ha_discovery=ha_discovery)
         self.run_device(device_thread, *connections)
 
     def run_device(self, device_thread, *connections):
@@ -618,6 +581,8 @@ class Hcpy:
             device = Mock()
             device.state = {}
             device.availability.side_effect = lambda: dict(self.levels)
+            device.writable_features.return_value = set()
+            device.reconnect_requests_answered.return_value = True
 
             def run_forever(on_message, on_open, on_close):
                 on_open(Mock())
@@ -729,6 +694,26 @@ class TestMqttRepublish:
 
         assert discovery_topics(hcpy.broker.retained) == DISCOVERY_TOPICS
 
+    def test_entity_removal_while_mqtt_down_published_on_connect(self, hcpy):
+        """Discovery removes the entities that earlier versions made for a command.
+
+        RetainedMessages keeps each empty retained config, so the republish removes the
+        entity from a broker that missed the removal.
+        """
+        old = BUTTON.replace("/button/", "/binary_sensor/")
+        hcpy.broker.retained[old] = "{}"
+        device = {**DEVICE, "features": {"39": BT_START_FEATURE}}
+
+        def connection(send):
+            hcpy.broker.connected = False
+            send(DEVICE_INFO)
+            hcpy.mqtt_connect()
+
+        hcpy.run(connection, ha_discovery=True, device=device)
+
+        assert BUTTON in hcpy.broker.retained
+        assert old not in hcpy.broker.retained
+
     def test_device_lwt_while_mqtt_down_published_on_connect(self, hcpy):
         hcpy.broker.connected = False
 
@@ -754,7 +739,7 @@ class TestMqttRepublish:
             send({"BSH.Common.Status.DoorState": "Closed"})
 
         def second(send):
-            # Device info of this connection did not arrive yet. The broker restarts without
+            # No message of this connection arrived yet. The broker restarts without
             # persistence.
             hcpy.broker.connected = False
             hcpy.broker.retained.clear()
@@ -835,7 +820,7 @@ class TestDeviceOfflineRepublish:
     """The offline device LWT that hcpy publishes while MQTT is down goes to the broker on
     the next republish."""
 
-    def test_offline_from_websocket_close(self, _hcprint, MockDevice, MockSocket, _time):
+    def test_offline_from_websocket_close(self, _hcprint, MockDevice, MockSocket, _time, tmp_path):
         broker = FakeBroker()
         retained = RetainedMessages(broker)
 
@@ -848,7 +833,14 @@ class TestDeviceOfflineRepublish:
         MockSocket.side_effect = [Mock(), SystemExit]
 
         with pytest.raises(SystemExit):
-            client_connect(retained, DEVICE, TOPIC, "", False)
+            client_connect(
+                retained,
+                DEVICE,
+                TOPIC,
+                "",
+                False,
+                SeenWritable(str(tmp_path / "seen_writable.json")),
+            )
         assert broker.retained[LWT_TOPIC] == "online"
 
         broker.connected = True
@@ -856,14 +848,23 @@ class TestDeviceOfflineRepublish:
 
         assert broker.retained[LWT_TOPIC] == "offline"
 
-    def test_offline_from_failed_websocket_connect(self, _hcprint, MockDevice, MockSocket, _time):
+    def test_offline_from_failed_websocket_connect(
+        self, _hcprint, MockDevice, MockSocket, _time, tmp_path
+    ):
         broker = FakeBroker()
         broker.connected = False
         retained = RetainedMessages(broker)
         MockSocket.side_effect = [OSError("connection refused"), SystemExit]
 
         with pytest.raises(SystemExit):
-            client_connect(retained, DEVICE, TOPIC, "", False)
+            client_connect(
+                retained,
+                DEVICE,
+                TOPIC,
+                "",
+                False,
+                SeenWritable(str(tmp_path / "seen_writable.json")),
+            )
         assert LWT_TOPIC not in broker.retained
 
         broker.connected = True
@@ -1082,35 +1083,95 @@ class TestPublishAvailability:
         assert broker.published == [(BT_START_TOPIC, "available")]
 
 
-def hob_info():
-    return hob_message(
-        "/iz/info", [{"mac": "AA-BB-CC-DD-EE-FF", "swVersion": "1.0.0"}], "RESPONSE"
-    )
+SERVICES = [
+    {"service": service, "version": version}
+    for service, version in (("ci", 3), ("iz", 1), ("ei", 2), ("ni", 1), ("ro", 1))
+]
+INFO = "/iz/info"
+DESCRIPTIONS = "/ro/allDescriptionChanges"
 
 
-def run_client_connect(MockSocket, broker, connections, tmp_path, after_message=None):
-    """Run client_connect with a real HCDevice, one websocket per item of connections.
+def description_answer(changes=()):
+    """Return the answer to /ro/allDescriptionChanges. The hob answer does not contain uid 39."""
+    data = [{"uid": 256, "parentUID": 0, "access": "READ", "available": True}]
+    return {"data": data + list(changes)}
 
-    Each item is the list of raw messages that the websocket delivers.
+
+def access_change_data(uid, access):
+    return {"uid": uid, "parentUID": 0, "access": access}
+
+
+def access_change(uid, access):
+    return hob_message("/ro/descriptionChange", [access_change_data(uid, access)])
+
+
+class FakeDevice:
+    """HCSocket stand-in for one websocket connection to a device.
+
+    run_forever() delivers /ei/initialValues, so HCDevice sends its reconnect requests from
+    its own thread. The device answers each GET with the msgID of the request and
+    answers[resource]: a dict of message fields, or None for no answer. A GET that answers
+    does not name gets empty data. After HCDevice sent /ro/allDescriptionChanges, the last
+    reconnect request, and the device delivered the answers, it delivers messages.
+    observe() runs after the answers and after each of the messages.
+    """
+
+    def __init__(self, answers=None, messages=(), services=SERVICES):
+        self.answers = {
+            "/ci/services": {"data": services},
+            INFO: {"data": [DEVICE_INFO]},
+            DESCRIPTIONS: description_answer(),
+            **(answers or {}),
+        }
+        self.messages = messages
+        self.inbox = queue.Queue()
+        self.observe = lambda: None
+
+    def send(self, msg):
+        if msg["action"] == "GET":
+            answer = self.answers.get(msg["resource"], {"data": []})
+            if answer is not None:
+                fields = {**msg, "action": "RESPONSE", **answer}
+                self.inbox.put(json.dumps(fields))
+        if msg["resource"] == DESCRIPTIONS:
+            self.inbox.put(None)
+
+    def close(self):
+        pass
+
+    def run_forever(self, on_message, on_open, on_close, on_error):
+        on_open(self)
+        initial_values = {
+            "sID": 1,
+            "msgID": 1,
+            "resource": "/ei/initialValues",
+            "version": 2,
+            "action": "POST",
+            "data": [{"edMsgID": 100}],
+        }
+        on_message(self, json.dumps(initial_values))
+        while (raw := self.inbox.get(timeout=5)) is not None:
+            on_message(self, raw)
+        self.observe()
+        for raw in self.messages:
+            on_message(self, raw)
+            self.observe()
+
+
+def run_client_connect(MockSocket, broker, connections, tmp_path, observe=None, features=None):
+    """Run client_connect with a real HCDevice, one websocket connection per FakeDevice.
+
+    Each call is one hcpy process: it reads devices.json features and seen_writable.json in
+    tmp_path.
     """
     config = tmp_path / "discovery.yaml"
     config.write_text("HA_DISCOVERY_PREFIX: homeassistant\n")
-
-    def make_ws(messages):
-        ws = Mock()
-
-        def run_forever(on_message, on_open, on_close, on_error):
-            on_open(ws)
-            for raw in messages:
-                on_message(ws, raw)
-                if after_message:
-                    after_message()
-
-        ws.run_forever = run_forever
-        return ws
-
-    MockSocket.side_effect = [make_ws(m) for m in connections] + [SystemExit]
-    device = {"host": "h", "name": NAME, "key": "k", "features": {"39": dict(BT_START_FEATURE)}}
+    for connection in connections:
+        connection.observe = observe or (lambda: None)
+    MockSocket.side_effect = list(connections) + [SystemExit]
+    features = copy.deepcopy(features or {"39": BT_START_FEATURE})
+    device = {"host": "h", "name": NAME, "key": "k", "features": features}
+    seen_writable = SeenWritable(str(tmp_path / "seen_writable.json"))
     with pytest.raises(SystemExit):
         client_connect(
             RetainedMessages(broker),
@@ -1118,9 +1179,15 @@ def run_client_connect(MockSocket, broker, connections, tmp_path, after_message=
             TOPIC,
             "",
             False,
+            seen_writable,
             ha_discovery=True,
             discovery_file=str(config),
         )
+
+
+BT_START_ID = "bsh_common_command_startbluetoothpresencedetection"
+BUTTON = f"homeassistant/button/hcpy/{NAME}_{BT_START_ID}/config"
+BT_START_STATE = f"{TOPIC}/state/{BT_START_ID}"
 
 
 @patch("hc2mqtt.time")
@@ -1130,25 +1197,17 @@ def run_client_connect(MockSocket, broker, connections, tmp_path, after_message=
 class TestClientConnectAvailability:
     """client_connect with a real HCDevice and real discovery, checked as HA sees it."""
 
-    BUTTON = (
-        "homeassistant/button/hcpy/"
-        f"{NAME}_bsh_common_command_startbluetoothpresencedetection/config"
-    )
-
     def test_button_available_only_while_hob_accepts_press(
         self, _dev_print, _print, MockSocket, _time, tmp_path
     ):
         broker = FakeBroker({"homeconnect/LWT": "online"})
         seen = []
 
-        def after_message():
-            if self.BUTTON in broker.retained:
-                seen.append(entity_available(broker.config(self.BUTTON), broker.retained))
-            else:
-                seen.append(None)
+        def observe():
+            seen.append(entity_available(broker.config(BUTTON), broker.retained))
 
-        messages = [hob_info(), writeonly_change(), none_change()]
-        run_client_connect(MockSocket, broker, [messages], tmp_path, after_message)
+        hob = FakeDevice(messages=[writeonly_change(), none_change()])
+        run_client_connect(MockSocket, broker, [hob], tmp_path, observe)
 
         # The access is none from devices.json, then WRITEONLY, then NONE.
         assert seen == [False, True, False]
@@ -1159,9 +1218,248 @@ class TestClientConnectAvailability:
         """The features dict keeps the access of the last description change."""
         broker = FakeBroker({"homeconnect/LWT": "online"})
 
-        run_client_connect(
-            MockSocket, broker, [[hob_info(), writeonly_change()], [hob_info()]], tmp_path
-        )
+        connections = [FakeDevice(messages=[writeonly_change()]), FakeDevice()]
+        run_client_connect(MockSocket, broker, connections, tmp_path)
 
         levels = [payload for topic, payload in broker.published if topic == BT_START_TOPIC]
         assert levels == ["available", "writable"]
+
+
+@patch("hc2mqtt.time")
+@patch("hc2mqtt.HCSocket")
+@patch("hc2mqtt.hcprint")
+@patch("HCDevice.HCDevice.print")
+class TestReconnectRequestAnswers:
+    """Availability levels and discovery of a connection wait until the device has answered
+    each reconnect request of the connection."""
+
+    @pytest.mark.parametrize(
+        "services, resource",
+        [
+            (SERVICES, INFO),
+            (SERVICES, "/ni/info"),
+            (SERVICES, "/ro/allMandatoryValues"),
+            (SERVICES, DESCRIPTIONS),
+            ([s for s in SERVICES if s["service"] != "iz"], "/ci/authentication"),
+            ([s for s in SERVICES if s["service"] != "iz"], "/ci/info"),
+        ],
+    )
+    def test_unanswered_request_holds_levels_and_discovery(
+        self, _dev_print, _print, MockSocket, _time, services, resource, tmp_path
+    ):
+        broker = FakeBroker()
+        hob = FakeDevice({resource: None}, [writeonly_change()], services)
+
+        run_client_connect(MockSocket, broker, [hob], tmp_path)
+
+        assert broker.retained[BT_START_STATE] == "False"
+        assert BT_START_TOPIC not in broker.retained
+        assert discovery_topics(broker.retained) == set()
+
+    def test_answer_with_other_msgid_does_not_count(
+        self, _dev_print, _print, MockSocket, _time, tmp_path
+    ):
+        broker = FakeBroker()
+        answer = {**description_answer(), "msgID": 9999}
+        hob = FakeDevice({DESCRIPTIONS: answer}, [writeonly_change()])
+
+        run_client_connect(MockSocket, broker, [hob], tmp_path)
+
+        assert broker.retained[BT_START_STATE] == "False"
+        assert BT_START_TOPIC not in broker.retained
+        assert discovery_topics(broker.retained) == set()
+
+    @pytest.mark.parametrize("resource", ["/ni/info", "/ro/allMandatoryValues", DESCRIPTIONS])
+    def test_error_answer_counts(self, _dev_print, _print, MockSocket, _time, resource, tmp_path):
+        """After an error answer to /ro/allDescriptionChanges, the features hold the access of
+        devices.json or of an earlier connection."""
+        broker = FakeBroker()
+
+        run_client_connect(MockSocket, broker, [FakeDevice({resource: {"code": 400}})], tmp_path)
+
+        assert BUTTON in broker.retained
+        assert broker.retained[BT_START_TOPIC] == "available"
+
+    def test_info_error_publishes_discovery_without_device_info(
+        self, _dev_print, _print, MockSocket, _time, tmp_path
+    ):
+        broker = FakeBroker()
+
+        run_client_connect(MockSocket, broker, [FakeDevice({INFO: {"code": 404}})], tmp_path)
+
+        device = broker.config(BUTTON)["device"]
+        assert device["identifiers"] == [NAME]
+        assert "connections" not in device
+        assert "sw_version" not in device
+
+
+CHILD_LOCK = "bsh_common_setting_childlock"
+POWER_STATE = "bsh_common_setting_powerstate"
+
+
+def child_lock(access):
+    return {
+        "524": {
+            "name": "BSH.Common.Setting.ChildLock",
+            "access": access,
+            "available": "true",
+            "refCID": "01",
+            "refDID": "00",
+        }
+    }
+
+
+def power_state(access):
+    return {
+        "539": {
+            "name": "BSH.Common.Setting.PowerState",
+            "access": access,
+            "available": "true",
+            "refCID": "03",
+            "refDID": "80",
+            "values": {"1": "Off", "2": "On"},
+        }
+    }
+
+
+def connect_with_access(uid, access):
+    """Return a device that gives access to uid in its /ro/allDescriptionChanges answer."""
+    return FakeDevice({DESCRIPTIONS: description_answer([access_change_data(uid, access)])})
+
+
+def published_components(published, feature_id):
+    """Return the component of each non-empty discovery config of a feature, in order."""
+    return [
+        topic.split("/")[1]
+        for topic, payload in published
+        if topic.endswith(f"_{feature_id}/config") and payload
+    ]
+
+
+def retained_components(broker, feature_id):
+    return [t.split("/")[1] for t in broker.retained if t.endswith(f"_{feature_id}/config")]
+
+
+@patch("hc2mqtt.time")
+@patch("hc2mqtt.HCSocket")
+@patch("hc2mqtt.hcprint")
+@patch("HCDevice.HCDevice.print")
+class TestClientConnectComponents:
+    """A feature that has been writable stays a control at all access values."""
+
+    def test_component_comes_from_description_answer(
+        self, _dev_print, _print, MockSocket, _time, tmp_path
+    ):
+        """devices.json gives access "none", the device gives READWRITE at connect."""
+        broker = FakeBroker()
+        hob = connect_with_access(524, "READWRITE")
+
+        run_client_connect(MockSocket, broker, [hob], tmp_path, features=child_lock("none"))
+
+        assert published_components(broker.published, CHILD_LOCK) == ["switch"]
+
+    def test_devices_json_access_counts(self, _dev_print, _print, MockSocket, _time, tmp_path):
+        """The hob reports PowerState READ while it is on.
+
+        Before the answer to /ro/allDescriptionChanges, the features hold the access in
+        devices.json, and discovery runs after the answer.
+        """
+        broker = FakeBroker()
+        hob = connect_with_access(539, "READ")
+
+        run_client_connect(MockSocket, broker, [hob], tmp_path, features=power_state("readWrite"))
+
+        assert published_components(broker.published, POWER_STATE) == ["switch"]
+
+    def test_reconnect_while_read_keeps_control(
+        self, _dev_print, _print, MockSocket, _time, tmp_path
+    ):
+        """The hob is off at the first connection and on at the second."""
+        broker = FakeBroker()
+        connections = [connect_with_access(539, "READWRITE"), connect_with_access(539, "READ")]
+
+        run_client_connect(
+            MockSocket, broker, connections, tmp_path, features=power_state("readWrite")
+        )
+
+        assert published_components(broker.published, POWER_STATE) == ["switch", "switch"]
+
+    def test_writable_mid_session_replaces_entity(
+        self, _dev_print, _print, MockSocket, _time, tmp_path
+    ):
+        broker = FakeBroker()
+        hob = FakeDevice(messages=[access_change(524, "READWRITE")])
+
+        run_client_connect(MockSocket, broker, [hob], tmp_path, features=child_lock("read"))
+
+        assert published_components(broker.published, CHILD_LOCK) == ["binary_sensor", "switch"]
+        assert retained_components(broker, CHILD_LOCK) == ["switch"]
+
+    def test_seen_writable_survives_restart(self, _dev_print, _print, MockSocket, _time, tmp_path):
+        broker = FakeBroker()
+        first = connect_with_access(524, "READWRITE")
+        second = connect_with_access(524, "READ")
+        run_client_connect(MockSocket, broker, [first], tmp_path, features=child_lock("none"))
+        broker.published.clear()
+
+        run_client_connect(MockSocket, broker, [second], tmp_path, features=child_lock("none"))
+
+        assert published_components(broker.published, CHILD_LOCK) == ["switch"]
+
+    def test_writeonly_in_devices_json_is_button(
+        self, _dev_print, _print, MockSocket, _time, tmp_path
+    ):
+        """The device gives READWRITE at connect, but the devices.json access decides."""
+        broker = FakeBroker()
+        hob = connect_with_access(524, "READWRITE")
+
+        run_client_connect(MockSocket, broker, [hob], tmp_path, features=child_lock("writeOnly"))
+
+        assert published_components(broker.published, CHILD_LOCK) == ["button"]
+
+
+@patch("hc2mqtt.hcprint")
+class TestSeenWritable:
+    def test_file_format(self, _hcprint, tmp_path):
+        path = tmp_path / "seen_writable.json"
+        seen_writable = SeenWritable(str(path))
+
+        seen_writable.add("Hob", {"b", "a"})
+
+        assert json.loads(path.read_text()) == {"Hob": ["a", "b"]}
+
+    def test_known_names_are_not_new(self, _hcprint, tmp_path):
+        seen_writable = SeenWritable(str(tmp_path / "seen_writable.json"))
+        assert seen_writable.add("Hob", {"a"})
+
+        assert not seen_writable.add("Hob", {"a"})
+
+    def test_missing_file_gives_no_names(self, _hcprint, tmp_path):
+        seen_writable = SeenWritable(str(tmp_path / "seen_writable.json"))
+
+        assert seen_writable.get("Hob") == frozenset()
+        _hcprint.assert_not_called()
+
+    @pytest.mark.parametrize("content", ["", "{", '["a"]', '{"Hob": "a"}', '{"Hob": [1]}'])
+    def test_unusable_file_gives_no_names(self, _hcprint, content, tmp_path):
+        path = tmp_path / "seen_writable.json"
+        path.write_text(content)
+
+        seen_writable = SeenWritable(str(path))
+
+        assert seen_writable.get("Hob") == frozenset()
+        assert "ERROR cannot read" in _hcprint.call_args.args[0]
+
+    def test_unreadable_file_gives_no_names(self, _hcprint, tmp_path):
+        seen_writable = SeenWritable(str(tmp_path))
+
+        assert seen_writable.get("Hob") == frozenset()
+        assert "ERROR cannot read" in _hcprint.call_args.args[0]
+
+    def test_write_failure_keeps_names_in_memory(self, _hcprint, tmp_path):
+        seen_writable = SeenWritable(str(tmp_path / "missing" / "seen_writable.json"))
+
+        assert seen_writable.add("Hob", {"a"})
+
+        assert seen_writable.get("Hob") == frozenset({"a"})
+        assert "ERROR cannot write" in _hcprint.call_args.args[0]

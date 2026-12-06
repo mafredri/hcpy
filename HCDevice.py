@@ -52,6 +52,11 @@ from Crypto.Random import get_random_bytes
 from utils import AVAILABLE, UNAVAILABLE, WRITABLE, now
 
 
+def feature_writable(feature):
+    """Return True if the access of a feature is readWrite or writeOnly."""
+    return feature.get("access", "").lower() in ("readwrite", "writeonly")
+
+
 def feature_availability(feature):
     """Return the availability level of a feature: UNAVAILABLE, AVAILABLE or WRITABLE.
 
@@ -60,7 +65,7 @@ def feature_availability(feature):
     """
     if str(feature.get("available", True)).lower() == "false":
         return UNAVAILABLE
-    if feature.get("access", "").lower() in ("readwrite", "writeonly"):
+    if feature_writable(feature):
         return WRITABLE
     return AVAILABLE
 
@@ -82,6 +87,14 @@ class HCDevice:
         self.connected = False
         self.state_lock = threading.Lock()
         self.state = {}
+        # The reconnect requests are the GET requests that reconnect() sends after the
+        # device answered /ci/services. unanswered_reconnect_requests holds the msgIDs of the
+        # reconnect requests that the device did not answer yet. reconnect() holds
+        # reconnect_lock while it sends them, and get() takes the lock again to add a msgID,
+        # so the lock is reentrant.
+        self.reconnect_lock = threading.RLock()
+        self.reconnect_requests_sent = False
+        self.unanswered_reconnect_requests = set()
         self.set_init_feature_values()
 
     def set_init_feature_values(self):
@@ -230,6 +243,25 @@ class HCDevice:
                 if "name" in feature
             }
 
+    def writable_features(self):
+        """Return the names of the features that are writable now."""
+        with self.features_lock:
+            return {
+                feature["name"]
+                for feature in self.features.values()
+                if "name" in feature and feature_writable(feature)
+            }
+
+    def reconnect_requests_answered(self):
+        """Return True when the device has answered each reconnect request of this connection.
+
+        An answer is a RESPONSE with the msgID of the request, with data or with an error
+        code. Until then, the features can hold the access in devices.json or in a
+        description change of an earlier connection, and the state can lack the device info.
+        """
+        with self.reconnect_lock:
+            return self.reconnect_requests_sent and not self.unanswered_reconnect_requests
+
     # Test the feature of an appliance agains a data object
     def test_feature(self, data_array):
         for data in data_array:
@@ -356,7 +388,7 @@ class HCDevice:
         )
 
     # send a message to the device
-    def get(self, resource, version=1, action="GET", data=None):
+    def get(self, resource, version=1, action="GET", data=None, reconnect_request=False):
         if self._services_event.is_set():
             resource_parts = resource.split("/")
             if len(resource_parts) > 1:
@@ -392,6 +424,11 @@ class HCDevice:
 
             msg["data"] = data
 
+        if reconnect_request:
+            # Before the send, so that an answer cannot arrive before the msgID is known.
+            with self.reconnect_lock:
+                self.unanswered_reconnect_requests.add(msg["msgID"])
+
         try:
             if self.debug:
                 self.print(f"TX: {msg}")
@@ -411,25 +448,36 @@ class HCDevice:
             self.ws.close()
             return
 
-        # Gate endpoints based on advertised services (see /ci/services response).
-        # iz-capable devices (ci:3) use /iz/info for device identity.
-        # Non-iz devices (ci:2) use /ci/authentication + /ci/info.
-        if "iz" in self.services:
-            self.get("/iz/info")
-        else:
-            self.token = base64url_encode(get_random_bytes(32)).decode("UTF-8")
-            self.token = re.sub(r"=", "", self.token)
-            self.get("/ci/authentication", version=2, data={"nonce": self.token})
-            self.get("/ci/info")
+        # handle_message() takes reconnect_lock to mark an answer, so
+        # reconnect_requests_answered() is not True before the last reconnect request is sent.
+        with self.reconnect_lock:
+            # Gate endpoints based on advertised services (see /ci/services response).
+            # iz-capable devices (ci:3) use /iz/info for device identity.
+            # Non-iz devices (ci:2) use /ci/authentication + /ci/info.
+            if "iz" in self.services:
+                self.get("/iz/info", reconnect_request=True)
+            else:
+                self.token = base64url_encode(get_random_bytes(32)).decode("UTF-8")
+                self.token = re.sub(r"=", "", self.token)
+                self.get(
+                    "/ci/authentication",
+                    version=2,
+                    data={"nonce": self.token},
+                    reconnect_request=True,
+                )
+                self.get("/ci/info", reconnect_request=True)
 
-        # We need to send deviceReady for some devices or /ni/ will come back as 403 unauth
-        self.get("/ei/deviceReady", version=2, action="NOTIFY")
+            # We need to send deviceReady for some devices or /ni/ will come back as 403 unauth
+            # The device does not answer this NOTIFY, so reconnect_requests_answered() does not
+            # wait for it.
+            self.get("/ei/deviceReady", version=2, action="NOTIFY")
 
-        if "ni" in self.services:
-            self.get("/ni/info")
+            if "ni" in self.services:
+                self.get("/ni/info", reconnect_request=True)
 
-        self.get("/ro/allMandatoryValues")
-        self.get("/ro/allDescriptionChanges")
+            self.get("/ro/allMandatoryValues", reconnect_request=True)
+            self.get("/ro/allDescriptionChanges", reconnect_request=True)
+            self.reconnect_requests_sent = True
 
     def handle_message(self, buf):
         msg = json.loads(buf)
@@ -442,6 +490,10 @@ class HCDevice:
         version = msg["version"]
 
         values = {}
+
+        if action == "RESPONSE":
+            with self.reconnect_lock:
+                self.unanswered_reconnect_requests.discard(msg.get("msgID"))
 
         if "code" in msg:
             values = {

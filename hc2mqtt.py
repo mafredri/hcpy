@@ -2,6 +2,7 @@
 # Contact Bosh-Siemens Home Connect devices
 # and connect their messages to the mqtt server
 import json
+import os
 import signal
 import ssl
 import sys
@@ -139,6 +140,60 @@ def publish_availability(mydevice, retained, mqtt_topic):
         # Only the thread of the device changes retained, so this read needs no lock.
         if retained.availability.get(topic) != level:
             retained.availability.publish(topic, level)
+
+
+class SeenWritable:
+    """The names of the seen-writable features of each device.
+
+    A seen-writable feature is a feature that hcpy has seen with access readWrite or
+    writeOnly, in devices.json or in a description change. hcpy adds names and never
+    removes them, so discovery keeps a feature a control when the device makes it
+    read-only. The file at path keeps the names across restarts as
+    {"<device name>": ["<feature name>", ...]}. If the file is missing or cannot be read,
+    hcpy starts with no names and replaces the file when it adds a name. If hcpy cannot
+    write the file, it keeps the names in memory.
+    """
+
+    def __init__(self, path):
+        self.path = path
+        self.lock = Lock()
+        self.names = {}
+        try:
+            with open(path, "r") as f:
+                data = json.load(f)
+            if not isinstance(data, dict) or not all(
+                isinstance(names, list) and all(isinstance(n, str) for n in names)
+                for names in data.values()
+            ):
+                raise ValueError('expected {"<device name>": ["<feature name>", ...]}')
+            self.names = {device: set(names) for device, names in data.items()}
+        except FileNotFoundError:
+            pass
+        except Exception as e:
+            hcprint(f"ERROR cannot read {path}, starting with no seen-writable features: {e}")
+
+    def get(self, device_name):
+        with self.lock:
+            return frozenset(self.names.get(device_name, ()))
+
+    def add(self, device_name, names):
+        """Add names to device_name. Return True if a name was new."""
+        with self.lock:
+            known = self.names.setdefault(device_name, set())
+            if names <= known:
+                return False
+            known |= names
+            data = {device: sorted(names) for device, names in self.names.items()}
+            try:
+                tmp_path = f"{self.path}.tmp"
+                with open(tmp_path, "w") as f:
+                    json.dump(data, f, indent=2, sort_keys=True)
+                os.replace(tmp_path, self.path)
+            except OSError as e:
+                hcprint(
+                    f"ERROR cannot write {self.path}, seen-writable features are lost on exit: {e}"
+                )
+            return True
 
 
 @click.command()
@@ -293,6 +348,7 @@ def hc2mqtt(
     client.loop_start()
 
     shutdown = Event()
+    seen_writable = SeenWritable(os.path.join(os.path.dirname(devices_file), "seen_writable.json"))
 
     for device in devices:
         mqtt_topic = mqtt_prefix + clean_international_text(device["name"])
@@ -306,6 +362,7 @@ def hc2mqtt(
                 mqtt_topic,
                 domain_suffix,
                 debug,
+                seen_writable,
                 shutdown,
                 ha_discovery,
                 discovery_file,
@@ -338,6 +395,7 @@ def client_connect(
     mqtt_topic,
     domain_suffix,
     debug,
+    seen_writable,
     shutdown=None,
     ha_discovery=False,
     discovery_file=None,
@@ -347,16 +405,31 @@ def client_connect(
     name = device["name"]
     mydevice = None
     discovery_published = False
+    # HCDevice changes the access in device["features"] with description changes, so keep
+    # the access in devices.json that decides between button and switch.
+    write_only_names = frozenset(
+        feature["name"]
+        for feature in device["features"].values()
+        if "name" in feature and feature.get("access", "").lower() == "writeonly"
+    )
 
     def on_message(msg):
         nonlocal discovery_published
         try:
             handle_device_message(msg, mydevice, retained, mqtt_topic, name, debug)
+            # On the first message of a process, the features hold the access in devices.json.
+            # Later, a description change can replace that access.
+            new_writable = seen_writable.add(name, mydevice.writable_features())
+            # Availability levels and discovery wait until the device has answered all
+            # reconnect requests of this connection. Then the features hold the access of this
+            # connection, and the state holds the device info for the HA device registry. If
+            # the device answers the info request with an error code, the device data in the
+            # discovery configs has no MAC address, versions or serial number.
+            if not mydevice.reconnect_requests_answered():
+                return
             publish_availability(mydevice, retained, mqtt_topic)
-            # Wait until /ci/info or /iz/info has been processed so discovery
-            # has access to MAC, firmware, etc.
-            device_info_ready = "mac" in mydevice.state or "swVersion" in mydevice.state
-            if ha_discovery and not discovery_published and device_info_ready:
+            # A feature that becomes writable for the first time becomes a control.
+            if ha_discovery and (new_writable or not discovery_published):
                 publish_ha_discovery(
                     discovery_file,
                     device,
@@ -364,6 +437,8 @@ def client_connect(
                     retained.discovery,
                     mqtt_topic,
                     events_as_sensors,
+                    seen_writable.get(name),
+                    write_only_names,
                 )
                 discovery_published = True
         except Exception as e:

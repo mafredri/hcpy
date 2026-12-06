@@ -2,6 +2,7 @@ import json
 
 import yaml
 
+from HCDevice import feature_writable
 from utils import AVAILABLE, WRITABLE, availability_topic, clean_international_text, now
 
 CONTROL_COMPONENT_TYPES = ["switch", "number", "light", "button", "select"]
@@ -24,8 +25,28 @@ def feature_availability_entry(mqtt_topic, feature_name, write_only):
 
 
 def publish_ha_discovery(
-    discovery_yaml_path, device, device_state, store, mqtt_topic, events_as_sensors
+    discovery_yaml_path,
+    device,
+    device_state,
+    store,
+    mqtt_topic,
+    events_as_sensors,
+    seen_writable=frozenset(),
+    write_only_names=frozenset(),
 ):
+    """Publish the HA discovery config of each feature of device.
+
+    seen_writable: names of the seen-writable features of device, the features that hcpy
+    has seen with access readWrite or writeOnly. A description change can make such a
+    feature read-only, but a feature that seen_writable names is a control at all access
+    values. A command, and a feature whose access is readWrite or writeOnly now, is also a
+    control.
+
+    write_only_names: names of the features whose access in devices.json is writeOnly. A
+    boolean control is a button when it is a command or write_only_names names it, and a
+    switch in all other cases. Thus the access in a description change does not change a
+    switch into a button or a button into a switch.
+    """
     config = None
     try:
         with open(discovery_yaml_path, "r") as yaml_config:
@@ -131,7 +152,7 @@ def publish_ha_discovery(
         published.add(topic)
         store.publish(topic, payload)
 
-    command_ids = []
+    old_component_types = {}  # {feature_id: components of earlier configs to remove}
     for feature in ADDITIONAL_FEATURES + list(device["features"].values()):
         if "name" not in feature:
             continue  # TODO we could display things based on UID?
@@ -178,15 +199,13 @@ def publish_ha_discovery(
         refCID = feature.get("refCID", None)
         refDID = feature.get("refDID", None)
         handling = feature.get("handling", None)
-        access = feature.get("access", "").lower()
         # Names that contain ".Command." are the <command> elements of the device
-        # description. A description change can change the access of a command, and the
-        # access at discovery is often the access in devices.json, "none". Discovery
-        # treats a command as writeOnly, so the access does not change its component.
+        # description. The access of a command at discovery is often the access in
+        # devices.json, "none", so its data type alone gives its component.
         is_command = ".Command." in name
+        control = is_command or name in seen_writable or feature_writable(feature)
         if is_command:
-            access = "writeonly"
-            command_ids.append(feature_id)
+            old_component_types[feature_id] = ACCESS_COMPONENT_TYPES
         value = feature.get("value", None)
         values = feature.get("values", None)
         state_topic = f"{mqtt_topic}/state/{feature_id}"
@@ -296,6 +315,8 @@ def publish_ha_discovery(
             is_event_feature = True
         else:
             component_type = "sensor"
+        if control and not is_command:
+            old_component_types[feature_id] = [component_type]
 
         # Temperature
         # 07/A1|A4 = °C setpoints/reads (SetpointTemperature, MeatProbeTemperature,
@@ -335,10 +356,7 @@ def publish_ha_discovery(
             discovery_payload["json_attributes_topic"] = state_topic
 
         # Setup Controllable options
-        # Access can be read, readwrite, writeonly, none
-        if (
-            (uid is not None) and (access == "writeonly" or access == "readwrite")
-        ) or override_component_type in CONTROL_COMPONENT_TYPES:
+        if (uid is not None and control) or override_component_type in CONTROL_COMPONENT_TYPES:
             # 01/00 is binary true/false
             # 01/01 is binary true/false only seen for Cooking.Common.Setting.ButtonTones
             # 15/81 accept/reject commands: AcknowledgeEvent is special-cased above
@@ -350,7 +368,7 @@ def publish_ha_discovery(
             ):
                 if override_component_type == "light":
                     component_type = "light"
-                elif access == "writeonly" or override_component_type == "button":
+                elif is_command or name in write_only_names or override_component_type == "button":
                     component_type = "button"
                     discovery_payload["command_topic"] = f"{mqtt_topic}/set"
                     discovery_payload["payload_press"] = f'[{{"uid":{uid},"value":true}}]'
@@ -463,7 +481,7 @@ def publish_ha_discovery(
 
         if uid is not None:
             # An override can make any feature a button, and a button has no value to read.
-            write_only = access == "writeonly" or component_type == "button"
+            write_only = is_command or name in write_only_names or component_type == "button"
             discovery_payload["availability"] = discovery_payload["availability"] + [
                 feature_availability_entry(mqtt_topic, name, write_only)
             ]
@@ -547,11 +565,12 @@ def publish_ha_discovery(
             )
             publish(binary_topic, json.dumps(binary_payload))
 
-    # Earlier hcpy versions gave a command the component of its access at discovery. An empty
-    # retained config makes HA remove such an entity. This runs after the loop, so a continue
-    # in the loop does not skip it.
-    for feature_id in command_ids:
-        for old_type in ACCESS_COMPONENT_TYPES:
+    # Earlier hcpy versions gave a feature the component of its access at discovery. Thus a
+    # command can have an entity of each component, and a control can have the entity that the
+    # feature gets when it is not a control. An empty retained config makes HA remove such an
+    # entity. This runs after the loop, so a continue in the loop does not skip it.
+    for feature_id, old_types in old_component_types.items():
+        for old_type in old_types:
             old_topic = clean_international_text(
                 f"{HA_DISCOVERY_PREFIX}/{old_type}/hcpy/{device_ident}_{feature_id}/config"
             )
