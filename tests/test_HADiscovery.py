@@ -149,6 +149,8 @@ class TestHADiscovery:
         for call in calls:
             args = call[0]
             topic = args[0]
+            if not args[1]:  # An empty config removes an entity.
+                continue
             if "switch" in topic:
                 switch_found = True
                 payload = args[1]
@@ -179,6 +181,8 @@ class TestHADiscovery:
         for call in calls:
             args = call[0]
             topic = args[0]
+            if not args[1]:  # An empty config removes an entity.
+                continue
             if "number" in topic:
                 number_found = True
                 payload = args[1]
@@ -285,6 +289,8 @@ class TestHADiscovery:
         found = {}
         for call in mock_mqtt_client.publish.call_args_list:
             topic = call[0][0]
+            if not call[0][1]:  # An empty config removes an entity.
+                continue
             if "sensor" in topic and "fahrenheit" in topic:
                 found[topic] = json.loads(call[0][1])
         assert len(found) == 2, "expected 2 fahrenheit sensor topics, got %r" % list(found)
@@ -308,6 +314,8 @@ class TestHADiscovery:
         calls = mock_mqtt_client.publish.call_args_list
         for call in calls:
             args = call[0]
+            if not args[1]:  # An empty config removes an entity.
+                continue
             if "select" in args[0]:
                 payload = args[1]
                 payload_data = json.loads(payload)
@@ -1379,10 +1387,18 @@ ONLINE_LWT = {"test/LWT": "online", f"{MQTT_TOPIC}/LWT": "online"}
 LEVELS = ("unavailable", "available", "writable")
 
 
-def discover(features, config, device_state, broker=None, write_only_names=frozenset()):
+def discover(
+    features,
+    config,
+    device_state,
+    broker=None,
+    write_only_names=frozenset(),
+    seen_writable=frozenset(),
+):
     """Publish discovery for a device with features to broker and return the broker.
 
     write_only_names: the features whose access in devices.json is writeOnly.
+    seen_writable: the seen-writable features.
     """
     broker = broker or FakeBroker()
     store = RetainedMessages(broker).discovery
@@ -1395,6 +1411,7 @@ def discover(features, config, device_state, broker=None, write_only_names=froze
             store,
             MQTT_TOPIC,
             False,
+            seen_writable=seen_writable,
             write_only_names=write_only_names,
         )
     return broker
@@ -1713,6 +1730,32 @@ class TestCommandDiscovery:
 
         assert config_topic("binary_sensor", "bsh_common_setting_childlock") in broker.retained
         assert sensor in broker.retained
+
+
+class TestSeenWritableDiscovery:
+    def test_seen_writable_removes_old_entities(self, sample_discovery_config, device_state):
+        """Earlier versions made a button for a boolean feature with writeOnly access."""
+        features = {
+            "524": {
+                "name": "BSH.Common.Setting.ChildLock",
+                "access": "read",
+                "refCID": "01",
+                "refDID": "00",
+            },
+        }
+        feature_id = "bsh_common_setting_childlock"
+        old = FakeBroker({config_topic("button", feature_id): "{}"})
+
+        broker = discover(
+            features,
+            sample_discovery_config,
+            device_state,
+            old,
+            seen_writable={"BSH.Common.Setting.ChildLock"},
+        )
+
+        topics = [t for t in broker.retained if t.endswith(f"_{feature_id}/config")]
+        assert topics == [config_topic("switch", feature_id)]
 
 
 if __name__ == "__main__":

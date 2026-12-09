@@ -152,7 +152,7 @@ def publish_ha_discovery(
         published.add(topic)
         store.publish(topic, payload)
 
-    old_component_types = {}  # {feature_id: components of earlier configs to remove}
+    cleanup_ids = []  # The features whose configs of other components this call removes.
     for feature in ADDITIONAL_FEATURES + list(device["features"].values()):
         if "name" not in feature:
             continue  # TODO we could display things based on UID?
@@ -204,8 +204,8 @@ def publish_ha_discovery(
         # devices.json, "none", so its data type alone gives its component.
         is_command = ".Command." in name
         control = is_command or name in seen_writable or feature_writable(feature)
-        if is_command:
-            old_component_types[feature_id] = ACCESS_COMPONENT_TYPES
+        if control:
+            cleanup_ids.append(feature_id)
         value = feature.get("value", None)
         values = feature.get("values", None)
         state_topic = f"{mqtt_topic}/state/{feature_id}"
@@ -315,8 +315,6 @@ def publish_ha_discovery(
             is_event_feature = True
         else:
             component_type = "sensor"
-        if control and not is_command:
-            old_component_types[feature_id] = [component_type]
 
         # Temperature
         # 07/A1|A4 = °C setpoints/reads (SetpointTemperature, MeatProbeTemperature,
@@ -566,11 +564,11 @@ def publish_ha_discovery(
             publish(binary_topic, json.dumps(binary_payload))
 
     # Earlier hcpy versions gave a feature the component of its access at discovery. Thus a
-    # command can have an entity of each component, and a control can have the entity that the
-    # feature gets when it is not a control. An empty retained config makes HA remove such an
-    # entity. This runs after the loop, so a continue in the loop does not skip it.
-    for feature_id, old_types in old_component_types.items():
-        for old_type in old_types:
+    # command or a seen-writable feature can have an entity of each component. An empty
+    # retained config makes HA remove such an entity. This runs after the loop, so a continue in
+    # the loop does not skip it.
+    for feature_id in cleanup_ids:
+        for old_type in ACCESS_COMPONENT_TYPES:
             old_topic = clean_international_text(
                 f"{HA_DISCOVERY_PREFIX}/{old_type}/hcpy/{device_ident}_{feature_id}/config"
             )
