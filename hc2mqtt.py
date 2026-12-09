@@ -158,11 +158,9 @@ def hc2mqtt(
             hcprint(f"MQTT connection established: {rc}")
             client.publish(f"{mqtt_prefix}LWT", payload="online", qos=0, retain=True)
             # The broker can miss a publish or lose all retained messages. Thus publish the
-            # retained messages of each device again. paho holds a lock while it calls
-            # on_connect. When a write fails, paho calls on_disconnect in the publishing thread,
-            # which then waits for that lock while it can hold the lock of a RetainedMessages.
-            # Thus republish in a new thread.
-            Thread(target=republish_all, daemon=True).start()
+            # retained messages of each device again.
+            for retained in retained_per_device:
+                retained.republish()
             # Re-subscribe to all device topics on reconnection
             for device in devices:
                 cleaned_name = clean_international_text(device["name"])
@@ -191,10 +189,6 @@ def hc2mqtt(
                             client.subscribe(mqtt_selected_program_topic)
         else:
             hcprint(f"ERROR MQTT connection failed: {rc}")
-
-    def republish_all():
-        for retained in retained_per_device:
-            retained.republish()
 
     def on_disconnect(client, userdata, rc):
         hcprint(f"ERROR MQTT client disconnected: {rc}")
@@ -265,6 +259,11 @@ def hc2mqtt(
     client.on_message = on_message
     retained_per_device = []  # One RetainedMessages for each device. on_connect republishes them.
     client.connect(host=mqtt_host, port=mqtt_port, keepalive=70)
+    # After loop_start(), publish() only adds the packet to the queue of paho, and only the
+    # network thread of paho writes to the socket. If two threads write to the socket, packets
+    # can go out in the wrong order or with mixed bytes. Thus call loop_start() before the
+    # device threads start.
+    client.loop_start()
 
     shutdown = Event()
 
@@ -295,7 +294,11 @@ def hc2mqtt(
 
     signal.signal(signal.SIGTERM, handle_exit)
     signal.signal(signal.SIGINT, handle_exit)
-    client.loop_forever()
+    # loop_start() of paho 1.6.1 sets client._thread. hcpy does not stop that thread, so it stops
+    # only on an exception. Then hcpy exits with an error code. handle_exit runs during join().
+    client._thread.join()
+    hcprint("ERROR MQTT network thread stopped")
+    sys.exit(1)
 
 
 global dev

@@ -1,12 +1,19 @@
 import json
+import os
+import signal
+import socket
+import subprocess
+import sys
 import threading
 from contextlib import ExitStack
+from pathlib import Path
 from unittest.mock import Mock, patch
 
+import paho.mqtt.client as mqtt
 import pytest
 
 from hc2mqtt import RetainedMessages, client_connect, handle_device_message, hc2mqtt
-from tests.fake_mqtt import FakeBroker
+from tests.fake_mqtt import FakeBroker, MqttServer
 
 
 def make_device(state=None):
@@ -572,7 +579,7 @@ def discovery_topics(broker_retained):
 class Hcpy:
     """Run hc2mqtt with a FakeBroker as the paho client and one scripted device.
 
-    Patch Thread, so that the test runs the device thread and the republish threads.
+    Patch Thread, so that the test runs the device thread.
     """
 
     def __init__(self, tmp_path):
@@ -615,7 +622,10 @@ class Hcpy:
         ]
         if ha_discovery:
             args.append("--ha-discovery")
-        hc2mqtt.main(args, standalone_mode=False)
+        # The network thread of FakeBroker stops at once, so hc2mqtt exits after it starts the
+        # device thread.
+        with pytest.raises(SystemExit):
+            hc2mqtt.main(args, standalone_mode=False)
         (device_thread,) = self.started
         self.started.clear()
 
@@ -645,14 +655,8 @@ class Hcpy:
         if errors:
             raise errors[0]
 
-    def mqtt_connect(self, run=True):
-        """Connect MQTT and return the threads that on_connect starts. Run them if run."""
+    def mqtt_connect(self):
         self.broker.reconnect()
-        threads, self.started = self.started, []
-        if run:
-            for thread in threads:
-                thread.target(*thread.args)
-        return threads
 
 
 @pytest.fixture
@@ -750,59 +754,197 @@ class TestMqttRepublish:
         assert discovery_topics(hcpy.broker.retained) == set()
 
     def test_republish_racing_new_value_leaves_newest_on_broker(self, hcpy):
-        """A republish stores no old value on the broker after a newer one.
+        """The newest payload of a topic is the last payload that goes to the broker.
 
-        The republish starts to publish Closed. Then the device thread delivers Open. The
-        republish continues only after the device thread waits for the lock, or after
-        it published Open if there is no lock.
+        The republish starts to publish Closed. Then the device thread delivers Open. The device
+        thread must wait until the republish is done.
         """
-        progressed = threading.Event()
         republish_publishes_door = threading.Event()
         resume_republish = threading.Event()
-
-        class SignalingLock:
-            """Lock that sets progressed when a thread must wait for it."""
-
-            def __init__(self):
-                self.lock = threading.Lock()
-
-            def __enter__(self):
-                if not self.lock.acquire(blocking=False):
-                    progressed.set()
-                    self.lock.acquire()
-
-            def __exit__(self, *exc):
-                self.lock.release()
+        broker_publish = hcpy.broker.publish
 
         def connection(send):
             send({"BSH.Common.Status.DoorState": "Closed"})
-            (republish,) = hcpy.mqtt_connect(run=False)
-            republish_thread = threading.Thread(target=republish.target, args=republish.args)
-            broker_publish = hcpy.broker.publish
+            # paho calls on_connect in its network thread.
+            network_thread = threading.Thread(target=hcpy.mqtt_connect, daemon=True)
+            device_thread = threading.Thread(
+                target=send, args=({"BSH.Common.Status.DoorState": "Open"},), daemon=True
+            )
 
             def publish(topic, payload=None, qos=0, retain=False):
-                if threading.current_thread() is republish_thread and topic == DOOR_TOPIC:
+                if threading.current_thread() is network_thread and topic == DOOR_TOPIC:
                     republish_publishes_door.set()
-                    resume_republish.wait()
+                    resume_republish.wait(timeout=5)
                 broker_publish(topic, payload, qos, retain)
 
-            def device():
-                send({"BSH.Common.Status.DoorState": "Open"})
-                progressed.set()
-
             hcpy.broker.publish = publish
-            republish_thread.start()
-            assert republish_publishes_door.wait(timeout=5)
-            device_thread = threading.Thread(target=device)
-            device_thread.start()
-            assert progressed.wait(timeout=5)
-            resume_republish.set()
-            republish_thread.join()
-            device_thread.join()
+            try:
+                network_thread.start()
+                assert republish_publishes_door.wait(timeout=5)
+                device_thread.start()
+                device_thread.join(timeout=0.5)
+                assert device_thread.is_alive()
+            finally:
+                resume_republish.set()
+                for thread in (network_thread, device_thread):
+                    if thread.is_alive():
+                        thread.join(timeout=5)
 
-        with patch("hc2mqtt.Lock", SignalingLock):
-            hcpy.run(connection)
+        hcpy.run(connection)
 
         door = [payload for topic, payload in hcpy.broker.published if topic == DOOR_TOPIC]
         assert door == ["Closed", "Closed", "Open"]
         assert hcpy.broker.retained[DOOR_TOPIC] == "Open"
+
+
+class TestMqttSocketWrites:
+    def test_device_thread_does_not_write_to_mqtt_socket(self, tmp_path):
+        """If two threads write to the socket, packets can go out in the wrong order or with
+        mixed bytes. This test runs hc2mqtt with a real paho client and records each thread that
+        writes to the socket.
+        """
+        server = MqttServer()
+        writers = set()
+        device_threads = []
+        clients = []
+        shutdown = threading.Event()
+        real_client = mqtt.Client
+        real_create_connection = socket.create_connection
+
+        class RecordingSocket:
+            def __init__(self, sock):
+                self._sock = sock
+
+            def send(self, data):
+                writers.add(threading.current_thread())
+                return self._sock.send(data)
+
+            def __getattr__(self, name):
+                return getattr(self._sock, name)
+
+        def create_connection(*args, **kwargs):
+            return RecordingSocket(real_create_connection(*args, **kwargs))
+
+        def make_client(*args, **kwargs):
+            clients.append(real_client(*args, **kwargs))
+            return clients[-1]
+
+        def run_forever(on_message, on_open, on_close):
+            device_threads.append(threading.current_thread())
+            # paho writes the SUBSCRIBE of on_connect after on_connect returns.
+            if server.wait_for(lambda: server.subscribes == 1):
+                on_open(Mock())
+                on_message({"BSH.Common.Status.DoorState": "Closed"})
+                on_message({"BSH.Common.Status.DoorState": "Open"})
+            shutdown.wait(timeout=5)
+
+        devices_file = tmp_path / "devices.json"
+        devices_file.write_text(json.dumps([DEVICE]))
+        config_file = tmp_path / "config"
+        config_file.write_text("")
+        args = [
+            "--config",
+            str(config_file),
+            "--devices_file",
+            str(devices_file),
+            "--mqtt_host",
+            "127.0.0.1",
+            "--mqtt_port",
+            str(server.port),
+        ]
+
+        def run_main():
+            # hc2mqtt exits with SystemExit when loop_stop() stops the network thread.
+            with pytest.raises(SystemExit):
+                hc2mqtt.main(args, standalone_mode=False)
+
+        device = Mock()
+        device.state = {}
+        device.run_forever = run_forever
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(socket, "create_connection", create_connection))
+            stack.enter_context(patch("hc2mqtt.mqtt.Client", make_client))
+            stack.enter_context(patch("hc2mqtt.Event", return_value=shutdown))
+            stack.enter_context(patch("hc2mqtt.signal.signal"))
+            stack.enter_context(patch("hc2mqtt.hcprint"))
+            stack.enter_context(patch("hc2mqtt.HCSocket"))
+            stack.enter_context(patch("hc2mqtt.HCDevice", return_value=device))
+            main_thread = threading.Thread(target=run_main, daemon=True)
+            main_thread.start()
+            try:
+                assert server.wait_for(lambda: (DOOR_TOPIC, "Open") in server.published)
+            finally:
+                shutdown.set()
+                for client in clients:
+                    client.disconnect()
+                    client.loop_stop()
+                for thread in [main_thread, *device_threads]:
+                    thread.join(timeout=5)
+                server.close()
+
+        door = [payload for topic, payload in server.published if topic == DOOR_TOPIC]
+        assert door == ["Closed", "Open"]
+        assert device_threads[0] not in writers
+
+
+class TestProcessExit:
+    """Run hc2mqtt.py as a process with a real paho client."""
+
+    def start(self, tmp_path, devices, server):
+        devices_file = tmp_path / "devices.json"
+        devices_file.write_text(json.dumps(devices))
+        config_file = tmp_path / "config"
+        config_file.write_text("")
+        env = {k: v for k, v in os.environ.items() if not k.startswith("HCPY_")}
+        return subprocess.Popen(
+            [
+                sys.executable,
+                "hc2mqtt.py",
+                "--config",
+                str(config_file),
+                "--devices_file",
+                str(devices_file),
+                "--mqtt_host",
+                "127.0.0.1",
+                "--mqtt_port",
+                str(server.port),
+            ],
+            cwd=Path(__file__).parent.parent,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+
+    def stop(self, process, server):
+        if process.poll() is None:
+            process.kill()
+        output = process.communicate(timeout=5)[0]
+        server.close()
+        return output
+
+    def test_exits_with_error_when_mqtt_network_thread_stops(self, tmp_path):
+        server = MqttServer()
+        # on_connect raises KeyError for a device without features, and the network thread of
+        # paho stops. The device thread connects to port 443 on 127.0.0.1.
+        device = {"name": NAME, "host": "127.0.0.1", "key": "AAAA"}
+        process = self.start(tmp_path, [device], server)
+        try:
+            returncode = process.wait(timeout=10)
+        finally:
+            output = self.stop(process, server)
+
+        assert "KeyError: 'features'" in output
+        assert returncode == 1
+
+    def test_sigterm_exits_while_mqtt_connected(self, tmp_path):
+        server = MqttServer()
+        process = self.start(tmp_path, [], server)
+        try:
+            assert server.wait_for(lambda: ("homeconnect/LWT", "online") in server.published)
+            process.send_signal(signal.SIGTERM)
+            returncode = process.wait(timeout=5)
+        finally:
+            self.stop(process, server)
+
+        assert returncode == 128 + signal.SIGTERM

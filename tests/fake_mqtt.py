@@ -1,4 +1,8 @@
-"""A paho client stand-in with the retained messages of a broker, for tests."""
+"""MQTT stand-ins for tests: a paho client stand-in and a minimal MQTT server."""
+
+import socket
+import struct
+import threading
 
 
 class FakeBroker:
@@ -41,5 +45,79 @@ class FakeBroker:
     def subscribe(self, *args, **kwargs):
         pass
 
-    def loop_forever(self, *args, **kwargs):
-        pass
+    def loop_start(self):
+        # A network thread that stops at once. hc2mqtt then exits with SystemExit(1).
+        self._thread = threading.Thread(target=lambda: None)
+        self._thread.start()
+
+
+class MqttServer:
+    """MQTT 3.1.1 server on a local TCP port for a real paho client. It accepts one connection.
+
+    It answers CONNECT with CONNACK. It records each PUBLISH as (topic, payload) and counts each
+    SUBSCRIBE, in the order of the bytes on the socket. It ignores all other packets.
+    """
+
+    def __init__(self):
+        self._listener = socket.create_server(("127.0.0.1", 0))
+        self.port = self._listener.getsockname()[1]
+        self.published = []
+        self.subscribes = 0
+        self._changed = threading.Condition()
+        self._conn = None
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def wait_for(self, predicate, timeout=5):
+        """Wait until predicate() is true. Return False after timeout seconds."""
+        with self._changed:
+            return self._changed.wait_for(predicate, timeout)
+
+    def close(self):
+        self._listener.close()
+        if self._conn is not None:
+            self._conn.close()
+
+    def _serve(self):
+        try:
+            self._conn, _ = self._listener.accept()
+            while True:
+                header = self._read(1)[0]
+                body = self._read(self._read_remaining_length())
+                self._handle(header, body)
+        except (OSError, EOFError):
+            pass
+
+    def _read(self, size):
+        data = b""
+        while len(data) < size:
+            chunk = self._conn.recv(size - len(data))
+            if not chunk:
+                raise EOFError
+            data += chunk
+        return data
+
+    def _read_remaining_length(self):
+        length, shift = 0, 0
+        while True:
+            byte = self._read(1)[0]
+            length |= (byte & 0x7F) << shift
+            shift += 7
+            if not byte & 0x80:
+                return length
+
+    def _handle(self, header, body):
+        packet_type = header >> 4
+        if packet_type == 1:  # CONNECT
+            self._conn.sendall(b"\x20\x02\x00\x00")
+            return
+        with self._changed:
+            if packet_type == 3:  # PUBLISH
+                (topic_length,) = struct.unpack("!H", body[:2])
+                topic_end = 2 + topic_length
+                topic = body[2:topic_end].decode()
+                # A PUBLISH with QoS 1 or 2 has a packet identifier after the topic.
+                payload_start = topic_end + (2 if header & 0x06 else 0)
+                self.published.append((topic, body[payload_start:].decode()))
+            elif packet_type == 8:  # SUBSCRIBE
+                self.subscribes += 1
+            self._changed.notify_all()
