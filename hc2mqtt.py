@@ -147,8 +147,8 @@ class SeenWritable:
 
     A seen-writable feature is a feature that hcpy has seen with access readWrite or
     writeOnly, in devices.json or in a description change. hcpy adds names and never
-    removes them, so discovery keeps a feature a control when the device makes it
-    read-only. The file at path keeps the names across restarts as
+    removes them, so discovery keeps the component of a writable feature when the device
+    makes the feature read-only. The file at path keeps the names across restarts as
     {"<device name>": ["<feature name>", ...]}. If the file is missing or cannot be read,
     hcpy starts with no names and replaces the file when it adds a name. If hcpy cannot
     write the file, it keeps the names in memory.

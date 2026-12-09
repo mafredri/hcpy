@@ -541,28 +541,33 @@ or serial number. If the device has not answered each request 10 seconds after
 
 ### Components
 
-A feature that has had `readWrite` or `writeOnly` access, in `devices.json` or
-in a description change, keeps the component of a writable feature from then
-on. For example, a hob reports `PowerState` with read access while it is on,
-and the switch stays a switch. When a feature becomes writable for the first
-time, discovery publishes its control and removes the entity that it had
-before.
+Discovery gives the component of a writable feature to a command (a feature
+whose name contains `.Command.`) and to a feature that has had `readWrite` or
+`writeOnly` access, in `devices.json` or in a description change. A later access
+change does not change this component. For example, a hob reports `PowerState`
+with read access while it is on, and the switch stays a switch. When a feature
+becomes writable for the first time, discovery runs again and publishes its new
+component.
 
-`hcpy` keeps the names of these features in `seen_writable.json`, in the
-directory of `devices.json` (`/config` in the HA add-on). The file has the format
+`hcpy` keeps the names of the features that have had `readWrite` or `writeOnly`
+access in `seen_writable.json`, in the directory of `devices.json` (`/config` in
+the HA add-on). The file has the format
 `{"<device name>": ["<feature name>", ...]}`. If the file is missing or cannot
 be read, `hcpy` starts with no names and replaces the file when it adds a name.
 If `hcpy` cannot write the file, it keeps the names in memory until it stops.
 
-A boolean command (a feature whose name contains `.Command.`) is a button. A
-boolean feature whose access in `devices.json` is `writeOnly` is also a button.
-All other writable boolean features are switches. The access in a description
-change does not change a switch into a button or a button into a switch.
-A command with another data type gets the component of its data type. For
-example, `BSH.Common.Command.SetWaterHardness` (refCID 18, refDID 81) is a
-sensor. A `MAGIC_OVERRIDES` entry sets the component of a feature. Discovery
-removes the entities of other components that earlier versions published for a
-command.
+The data type gives the component of a writable feature. A boolean command is a
+button. A boolean feature whose access in `devices.json` is `writeOnly` is also
+a button. All other writable boolean features are switches. The access in a
+description change does not change a switch into a button or a button into a
+switch. A data type without a control component (switch, number, light, button
+or select) gives the component of a read-only feature. For example,
+`BSH.Common.Command.SetWaterHardness` (refCID 18, refDID 81) is a sensor. A
+`MAGIC_OVERRIDES` entry sets the component of a feature: the bundled
+`discovery.yaml` makes `Cooking.Common.Setting.Lighting` a light. For each
+command and each feature that has had `readWrite` or `writeOnly` access,
+discovery removes the entities of other components that earlier versions
+published.
 
 ### Duration semantics (SECONDS, not minutes)
 

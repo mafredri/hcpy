@@ -38,14 +38,16 @@ def publish_ha_discovery(
 
     seen_writable: names of the seen-writable features of device, the features that hcpy
     has seen with access readWrite or writeOnly. A description change can make such a
-    feature read-only, but a feature that seen_writable names is a control at all access
-    values. A command, and a feature whose access is readWrite or writeOnly now, is also a
-    control.
+    feature read-only, but discovery gives it the component of a writable feature at all
+    access values. It does the same for a command and for a feature whose access is
+    readWrite or writeOnly now. The component of a writable feature is a control, a
+    component in CONTROL_COMPONENT_TYPES, when the data type of the feature has one. Else it
+    is the component of the data type. A MAGIC_OVERRIDES entry can set the component.
 
     write_only_names: names of the features whose access in devices.json is writeOnly. A
-    boolean control is a button when it is a command or write_only_names names it, and a
-    switch in all other cases. Thus the access in a description change does not change a
-    switch into a button or a button into a switch.
+    boolean control is a button when it is a command or write_only_names names it, else a
+    switch, unless a MAGIC_OVERRIDES entry sets its component. Thus the access in a
+    description change does not change a switch into a button or a button into a switch.
     """
     config = None
     try:
@@ -203,8 +205,11 @@ def publish_ha_discovery(
         # description. The access of a command at discovery is often the access in
         # devices.json, "none", so its data type alone gives its component.
         is_command = ".Command." in name
-        control = is_command or name in seen_writable or feature_writable(feature)
-        if control:
+        # These features get the component of a writable feature. It is a control only if the
+        # control block below has a component for the data type, or if a MAGIC_OVERRIDES entry
+        # sets a control.
+        writable_component = is_command or name in seen_writable or feature_writable(feature)
+        if writable_component:
             cleanup_ids.append(feature_id)
         value = feature.get("value", None)
         values = feature.get("values", None)
@@ -354,7 +359,9 @@ def publish_ha_discovery(
             discovery_payload["json_attributes_topic"] = state_topic
 
         # Setup Controllable options
-        if (uid is not None and control) or override_component_type in CONTROL_COMPONENT_TYPES:
+        if (
+            uid is not None and writable_component
+        ) or override_component_type in CONTROL_COMPONENT_TYPES:
             # 01/00 is binary true/false
             # 01/01 is binary true/false only seen for Cooking.Common.Setting.ButtonTones
             # 15/81 accept/reject commands: AcknowledgeEvent is special-cased above
