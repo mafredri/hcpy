@@ -1,4 +1,5 @@
 import json
+import threading
 from unittest.mock import Mock, patch
 
 import pytest
@@ -469,3 +470,29 @@ class TestAvailability:
 
         assert "99999" in device.features
         assert device.availability() == {BT_START: "available"}
+
+
+class TestMsgID:
+    def test_concurrent_gets_get_distinct_msgids(self):
+        """A get() that another thread calls during a send gets the next msgID."""
+        dev = make_device(IZ_SERVICES)
+        sent = []
+        first_send = threading.Event()
+        release = threading.Event()
+
+        def send(msg):
+            sent.append(msg["msgID"])
+            if len(sent) == 1:
+                first_send.set()
+                release.wait(timeout=5)
+
+        dev.ws.send.side_effect = send
+        writer = threading.Thread(target=dev.get, args=("/ro/allMandatoryValues",))
+        writer.start()
+        assert first_send.wait(timeout=5)
+
+        dev.get("/ro/allDescriptionChanges")
+        release.set()
+        writer.join(timeout=5)
+
+        assert sent == [1000, 1001]

@@ -78,6 +78,7 @@ class HCDevice:
         self.name = device.get("name")
         self.session_id = None
         self.tx_msg_id = None
+        self.tx_msg_id_lock = threading.Lock()
         self.device_name = "hcpy"
         self.device_id = "0badcafe"
         self.debug = debug
@@ -398,14 +399,6 @@ class HCDevice:
                 else:
                     self.print("ERROR service not known")
 
-        msg = {
-            "sID": self.session_id,
-            "msgID": self.tx_msg_id,
-            "resource": resource,
-            "version": version,
-            "action": action,
-        }
-
         if data is not None:
             if isinstance(data, list) is False:
                 data = [data]
@@ -422,6 +415,21 @@ class HCDevice:
                     # Raises exception on failure
                     data = self.test_program_data(data)
 
+        # The reconnect thread and the MQTT thread both send messages. Each message gets its
+        # own msgID, so a RESPONSE matches one request only.
+        with self.tx_msg_id_lock:
+            msg_id = self.tx_msg_id
+            self.tx_msg_id += 1
+
+        msg = {
+            "sID": self.session_id,
+            "msgID": msg_id,
+            "resource": resource,
+            "version": version,
+            "action": action,
+        }
+
+        if data is not None:
             msg["data"] = data
 
         if reconnect_request:
@@ -435,7 +443,6 @@ class HCDevice:
             self.ws.send(msg)
         except Exception as e:
             print(self.name, "Failed to send", e, msg, traceback.format_exc())
-        self.tx_msg_id += 1
 
     def reconnect(self):
         # Receive initialization message /ei/initialValues
@@ -505,7 +512,8 @@ class HCDevice:
                 # this is the first message they send to us and
                 # establishes our session plus message ids
                 self.session_id = msg["sID"]
-                self.tx_msg_id = msg["data"][0]["edMsgID"]
+                with self.tx_msg_id_lock:
+                    self.tx_msg_id = msg["data"][0]["edMsgID"]
 
                 self.reply(
                     msg,
