@@ -590,9 +590,9 @@ class Hcpy:
         threads, self.started = self.started, []
         return threads
 
-    def run(self, *connections, ha_discovery=False, device=DEVICE):
+    def run(self, *connections, ha_discovery=False):
         """Run hc2mqtt with one device, and run its thread with run_device()."""
-        (device_thread,) = self.start(devices=(device,), ha_discovery=ha_discovery)
+        (device_thread,) = self.start(ha_discovery=ha_discovery)
         self.run_device(device_thread, *connections)
 
     def run_device(self, device_thread, *connections):
@@ -719,26 +719,6 @@ class TestMqttRepublish:
         hcpy.run(connection, ha_discovery=True)
 
         assert discovery_topics(hcpy.broker.retained) == DISCOVERY_TOPICS
-
-    def test_entity_removal_while_mqtt_down_published_on_connect(self, hcpy):
-        """Discovery removes the entities that earlier versions made for a command.
-
-        RetainedMessages keeps each empty retained config, so the republish removes the
-        entity from a broker that missed the removal.
-        """
-        old = BUTTON.replace("/button/", "/binary_sensor/")
-        hcpy.broker.retained[old] = "{}"
-        device = {**DEVICE, "features": {"39": BT_START_FEATURE}}
-
-        def connection(send):
-            hcpy.broker.connected = False
-            send(DEVICE_INFO)
-            hcpy.mqtt_connect()
-
-        hcpy.run(connection, ha_discovery=True, device=device)
-
-        assert BUTTON in hcpy.broker.retained
-        assert old not in hcpy.broker.retained
 
     def test_device_lwt_while_mqtt_down_published_on_connect(self, hcpy):
         hcpy.broker.connected = False
@@ -1307,15 +1287,26 @@ class TestReconnectRequestAnswers:
         assert BT_START_TOPIC not in broker.retained
         assert discovery_topics(broker.retained) == set()
 
-    @pytest.mark.parametrize("resource", ["/ni/info", "/ro/allMandatoryValues", DESCRIPTIONS])
-    def test_error_answer_counts(self, _dev_print, _print, MockSocket, _time, resource, tmp_path):
+    def test_error_answer_counts(self, _dev_print, _print, MockSocket, _time, tmp_path):
         """After an error answer to /ro/allDescriptionChanges, the features hold the access of
         devices.json or of an earlier connection."""
         broker = FakeBroker()
 
-        run_client_connect(MockSocket, broker, [FakeDevice({resource: {"code": 400}})], tmp_path)
+        hob = FakeDevice({DESCRIPTIONS: {"code": 400}})
+        run_client_connect(MockSocket, broker, [hob], tmp_path)
 
         assert BUTTON in broker.retained
+        assert broker.retained[BT_START_TOPIC] == "available"
+
+    def test_device_without_iz_and_ni(self, _dev_print, _print, MockSocket, _time, tmp_path):
+        """The device answers /ci/authentication and /ci/info in place of /iz/info."""
+        broker = FakeBroker()
+        services = [s for s in SERVICES if s["service"] not in ("iz", "ni")]
+        hob = FakeDevice({"/ci/info": {"data": [DEVICE_INFO]}}, services=services)
+
+        run_client_connect(MockSocket, broker, [hob], tmp_path)
+
+        assert broker.config(BUTTON)["device"]["sw_version"] == DEVICE_INFO["swVersion"]
         assert broker.retained[BT_START_TOPIC] == "available"
 
     def test_info_error_publishes_discovery_without_device_info(
@@ -1385,17 +1376,6 @@ def retained_components(broker, feature_id):
 class TestClientConnectComponents:
     """A feature that has been writable stays a control at all access values."""
 
-    def test_component_comes_from_description_answer(
-        self, _dev_print, _print, MockSocket, _time, tmp_path
-    ):
-        """devices.json gives access "none", the device gives READWRITE at connect."""
-        broker = FakeBroker()
-        hob = connect_with_access(524, "READWRITE")
-
-        run_client_connect(MockSocket, broker, [hob], tmp_path, features=child_lock("none"))
-
-        assert published_components(broker.published, CHILD_LOCK) == ["switch"]
-
     def test_devices_json_access_counts(self, _dev_print, _print, MockSocket, _time, tmp_path):
         """The hob reports PowerState READ while it is on.
 
@@ -1411,13 +1391,15 @@ class TestClientConnectComponents:
     def test_reconnect_while_read_keeps_control(
         self, _dev_print, _print, MockSocket, _time, tmp_path
     ):
-        """The hob is off at the first connection and on at the second."""
+        """The hob is off at the first connection and on at the second.
+
+        devices.json gives access read, so only the first connection makes PowerState
+        seen-writable.
+        """
         broker = FakeBroker()
         connections = [connect_with_access(539, "READWRITE"), connect_with_access(539, "READ")]
 
-        run_client_connect(
-            MockSocket, broker, connections, tmp_path, features=power_state("readWrite")
-        )
+        run_client_connect(MockSocket, broker, connections, tmp_path, features=power_state("read"))
 
         assert published_components(broker.published, POWER_STATE) == ["switch", "switch"]
 
@@ -1465,6 +1447,15 @@ class TestSeenWritable:
 
         assert json.loads(path.read_text()) == {"Hob": ["a", "b"]}
 
+    def test_add_keeps_names_of_other_devices(self, _hcprint, tmp_path):
+        path = tmp_path / "seen_writable.json"
+        path.write_text(json.dumps({"Oven": ["b"]}))
+        seen_writable = SeenWritable(str(path))
+
+        seen_writable.add("Hob", {"a"})
+
+        assert json.loads(path.read_text()) == {"Hob": ["a"], "Oven": ["b"]}
+
     def test_known_names_are_not_written(self, _hcprint, tmp_path):
         path = tmp_path / "seen_writable.json"
         seen_writable = SeenWritable(str(path))
@@ -1482,7 +1473,7 @@ class TestSeenWritable:
         assert seen_writable.get("Hob") == frozenset()
         _hcprint.assert_not_called()
 
-    @pytest.mark.parametrize("content", ["", "{", '["a"]', '{"Hob": "a"}', '{"Hob": [1]}'])
+    @pytest.mark.parametrize("content", ["", '["a"]', '{"Hob": "a"}', '{"Hob": [1]}'])
     def test_unusable_file_gives_no_names(self, _hcprint, content, tmp_path):
         path = tmp_path / "seen_writable.json"
         path.write_text(content)

@@ -1456,13 +1456,15 @@ class TestFeatureAvailability:
         config = broker.config(config_topic("button", feature_id))
         assert available_per_level(config, feature_id) == ONLY_WRITABLE
 
+    @pytest.mark.parametrize("access", ["read", "none"])
     def test_write_only_feature_available_only_when_writable(
-        self, sample_discovery_config, device_state
+        self, access, sample_discovery_config, device_state
     ):
-        """A writeOnly feature has no value to read, also when its component is not a button."""
+        """A writeOnly feature of devices.json has no value to read, also when its component is
+        not a button and a description change gave it another access."""
         feature = {
             "name": "BSH.Common.Setting.TestValue",
-            "access": "writeOnly",
+            "access": access,
             "refCID": "11",
             "refDID": "A0",
         }
@@ -1471,11 +1473,29 @@ class TestFeatureAvailability:
             sample_discovery_config,
             device_state,
             write_only_names={"BSH.Common.Setting.TestValue"},
+            seen_writable={"BSH.Common.Setting.TestValue"},
         )
 
         feature_id = "bsh_common_setting_testvalue"
         config = broker.config(config_topic("number", feature_id))
         assert available_per_level(config, feature_id) == ONLY_WRITABLE
+
+    def test_writeonly_change_available_unless_unavailable(
+        self, sample_discovery_config, device_state
+    ):
+        """write_only_names does not name the feature, so writeOnly access from a description
+        change does not hide its value."""
+        feature = {
+            "name": "BSH.Common.Setting.TestValue",
+            "access": "writeOnly",
+            "refCID": "11",
+            "refDID": "A0",
+        }
+        broker = discover({"5000": feature}, sample_discovery_config, device_state)
+
+        feature_id = "bsh_common_setting_testvalue"
+        config = broker.config(config_topic("number", feature_id))
+        assert available_per_level(config, feature_id) == UNLESS_UNAVAILABLE
 
     @pytest.mark.parametrize(
         "component, feature",
