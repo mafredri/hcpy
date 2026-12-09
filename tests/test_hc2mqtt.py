@@ -303,6 +303,32 @@ class TestClientConnectDiscovery:
         assert client.publish.call_count >= 2  # Both messages were processed.
         assert mock_discovery.call_count == 1
 
+    def test_reruns_after_failed_discovery(
+        self, _print, mock_discovery, MockDevice, MockSocket, _time, tmp_path
+    ):
+        """A feature becomes writable on the second message, and that discovery raises."""
+        device = self._make_device([{}, {}, {}])
+        device.writable_features.side_effect = [set(), {"X"}, {"X"}]
+        MockDevice.return_value = device
+        mock_discovery.side_effect = [None, RuntimeError("discovery failed"), None]
+        MockSocket.side_effect = [Mock(), SystemExit]
+
+        with pytest.raises(SystemExit):
+            client_connect(
+                RetainedMessages(make_client()),
+                self.DEVICE,
+                TOPIC,
+                "",
+                False,
+                SeenWritable(str(tmp_path / "seen_writable.json")),
+                ha_discovery=True,
+                discovery_file="d",
+                events_as_sensors=False,
+            )
+
+        assert mock_discovery.call_count == 3
+        assert mock_discovery.call_args.args[6] == frozenset({"X"})
+
     def test_refires_after_reconnect(
         self, _print, mock_discovery, MockDevice, MockSocket, _time, tmp_path
     ):
@@ -1436,11 +1462,16 @@ class TestSeenWritable:
 
         assert json.loads(path.read_text()) == {"Hob": ["a", "b"]}
 
-    def test_known_names_are_not_new(self, _hcprint, tmp_path):
-        seen_writable = SeenWritable(str(tmp_path / "seen_writable.json"))
-        assert seen_writable.add("Hob", {"a"})
+    def test_known_names_are_not_written(self, _hcprint, tmp_path):
+        path = tmp_path / "seen_writable.json"
+        seen_writable = SeenWritable(str(path))
+        seen_writable.add("Hob", {"a"})
+        assert path.exists()
+        path.unlink()
 
-        assert not seen_writable.add("Hob", {"a"})
+        seen_writable.add("Hob", {"a"})
+
+        assert not path.exists()
 
     def test_missing_file_gives_no_names(self, _hcprint, tmp_path):
         seen_writable = SeenWritable(str(tmp_path / "seen_writable.json"))
@@ -1467,7 +1498,7 @@ class TestSeenWritable:
     def test_write_failure_keeps_names_in_memory(self, _hcprint, tmp_path):
         seen_writable = SeenWritable(str(tmp_path / "missing" / "seen_writable.json"))
 
-        assert seen_writable.add("Hob", {"a"})
+        seen_writable.add("Hob", {"a"})
 
         assert seen_writable.get("Hob") == frozenset({"a"})
         assert "ERROR cannot write" in _hcprint.call_args.args[0]

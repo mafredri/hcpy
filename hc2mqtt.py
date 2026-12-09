@@ -177,11 +177,11 @@ class SeenWritable:
             return frozenset(self.names.get(device_name, ()))
 
     def add(self, device_name, names):
-        """Add names to device_name. Return True if a name was new."""
+        """Add names to device_name. Write the file when a name is new."""
         with self.lock:
             known = self.names.setdefault(device_name, set())
             if names <= known:
-                return False
+                return
             known |= names
             data = {device: sorted(names) for device, names in self.names.items()}
             try:
@@ -193,7 +193,6 @@ class SeenWritable:
                 hcprint(
                     f"ERROR cannot write {self.path}, seen-writable features are lost on exit: {e}"
                 )
-            return True
 
 
 @click.command()
@@ -404,7 +403,9 @@ def client_connect(
     host = device["host"]
     name = device["name"]
     mydevice = None
-    discovery_published = False
+    # The seen-writable features that the last successful discovery of this connection used.
+    # None until discovery succeeds on the connection.
+    discovered_writable = None
     # HCDevice changes the access in device["features"] with description changes, so keep
     # the access in devices.json that decides between button and switch.
     write_only_names = frozenset(
@@ -414,12 +415,12 @@ def client_connect(
     )
 
     def on_message(msg):
-        nonlocal discovery_published
+        nonlocal discovered_writable
         try:
             handle_device_message(msg, mydevice, retained, mqtt_topic, name, debug)
             # On the first message of a process, the features hold the access in devices.json.
             # Later, a description change can replace that access.
-            new_writable = seen_writable.add(name, mydevice.writable_features())
+            seen_writable.add(name, mydevice.writable_features())
             # Availability levels and discovery wait until the device has answered all
             # reconnect requests of this connection. Then the features hold the access of this
             # connection, and the state holds the device info for the HA device registry. If
@@ -428,8 +429,12 @@ def client_connect(
             if not mydevice.reconnect_requests_answered():
                 return
             publish_availability(mydevice, retained, mqtt_topic)
-            # A feature that becomes writable for the first time becomes a control.
-            if ha_discovery and (new_writable or not discovery_published):
+            # Discovery runs when the seen-writable features differ from the ones that the last
+            # successful discovery of this connection used. Thus it runs on the first message
+            # after the wait, after a feature becomes seen-writable, and after a discovery that
+            # raised an exception.
+            writable = seen_writable.get(name)
+            if ha_discovery and writable != discovered_writable:
                 publish_ha_discovery(
                     discovery_file,
                     device,
@@ -437,10 +442,10 @@ def client_connect(
                     retained.discovery,
                     mqtt_topic,
                     events_as_sensors,
-                    seen_writable.get(name),
+                    writable,
                     write_only_names,
                 )
-                discovery_published = True
+                discovered_writable = writable
         except Exception as e:
             print(repr(e))
 
@@ -456,7 +461,7 @@ def client_connect(
         try:
             ws = HCSocket(host, device["key"], device.get("iv", None), domain_suffix, debug)
             mydevice = HCDevice(ws, device, debug)
-            discovery_published = False  # Re-publish discovery on each new connection.
+            discovered_writable = None  # Re-publish discovery on each new connection.
             dev[clean_international_text(name)] = mydevice
             hcprint(name, f"connecting to {host}")
             mydevice.run_forever(on_message=on_message, on_open=on_open, on_close=on_close)
