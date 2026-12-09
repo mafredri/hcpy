@@ -1139,10 +1139,11 @@ class FakeDevice:
     answers[resource]: a dict of message fields, or None for no answer. A GET that answers
     does not name gets empty data. After HCDevice sent /ro/allDescriptionChanges, the last
     reconnect request, and the device delivered the answers, it delivers messages.
-    observe() runs after the answers and after each of the messages.
+    observe() runs after the answers and after each of the messages. first_messages arrive
+    before /ei/initialValues.
     """
 
-    def __init__(self, answers=None, messages=(), services=SERVICES):
+    def __init__(self, answers=None, messages=(), services=SERVICES, first_messages=()):
         self.answers = {
             "/ci/services": {"data": services},
             INFO: {"data": [DEVICE_INFO]},
@@ -1150,6 +1151,7 @@ class FakeDevice:
             **(answers or {}),
         }
         self.messages = messages
+        self.first_messages = first_messages
         self.inbox = queue.Queue()
         self.observe = lambda: None
         self.closed = threading.Event()
@@ -1168,6 +1170,8 @@ class FakeDevice:
 
     def run_forever(self, on_message, on_open, on_close, on_error):
         on_open(self)
+        for raw in self.first_messages:
+            on_message(self, raw)
         initial_values = {
             "sID": 1,
             "msgID": 1,
@@ -1395,11 +1399,10 @@ class TestClientConnectComponents:
     def test_devices_json_access_counts(self, _dev_print, _print, MockSocket, _time, tmp_path):
         """The hob reports PowerState READ while it is on.
 
-        Before the answer to /ro/allDescriptionChanges, the features hold the access in
-        devices.json, and discovery runs after the answer.
+        The first message of the device changes the access in devices.json to READ.
         """
         broker = FakeBroker()
-        hob = connect_with_access(539, "READ")
+        hob = FakeDevice(first_messages=[access_change(539, "READ")])
 
         run_client_connect(MockSocket, broker, [hob], tmp_path, features=power_state("readWrite"))
 

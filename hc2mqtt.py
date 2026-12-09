@@ -14,7 +14,7 @@ import click_config_file
 import paho.mqtt.client as mqtt
 
 from HADiscovery import publish_ha_discovery
-from HCDevice import HCDevice
+from HCDevice import HCDevice, feature_writable
 from HCSocket import HCSocket
 from utils import availability_topic, clean_international_text, now
 
@@ -413,13 +413,21 @@ def client_connect(
         for feature in device["features"].values()
         if "name" in feature and feature.get("access", "").lower() == "writeonly"
     )
+    # No HCDevice of this process has changed the features yet, so they hold the access in
+    # devices.json.
+    seen_writable.add(
+        name,
+        {
+            feature["name"]
+            for feature in device["features"].values()
+            if "name" in feature and feature_writable(feature)
+        },
+    )
 
     def on_message(msg):
         nonlocal discovered_writable
         try:
             handle_device_message(msg, mydevice, retained, mqtt_topic, name, debug)
-            # On the first message of a process, the features hold the access in devices.json.
-            # Later, a description change can replace that access.
             seen_writable.add(name, mydevice.writable_features())
             # Availability levels and discovery wait until the device has answered all
             # reconnect requests of this connection. Then the features hold the access of this
