@@ -7,7 +7,6 @@ import ssl
 import sys
 import time
 from threading import Event, Lock, Thread
-from types import SimpleNamespace
 
 import click
 import click_config_file
@@ -23,13 +22,38 @@ def hcprint(*args):
     print(now(), *args, flush=True)
 
 
-class RetainedMessages:
-    """The last payload that hcpy published on each retained topic of one device.
+class RetainedTopics:
+    """The last payload that hcpy published on each retained topic of one kind, for one device.
 
-    lwt, discovery and state each map a topic to its payload. publish() stores a payload in
-    one of these dicts and publishes it in one step under the lock. republish() publishes all
-    stored payloads under the same lock. Thus a republish and a new value cannot interleave,
-    and the newest payload of a topic is the last payload that goes to paho.
+    publish() stores a payload and publishes it in one step under the lock. republish()
+    publishes all stored payloads under the same lock. Thus a republish and a new value cannot
+    interleave, and the newest payload of a topic is the last payload that goes to paho.
+    """
+
+    def __init__(self, client, lock):
+        self._client = client
+        self._lock = lock
+        self._payloads = {}
+
+    def publish(self, topic, payload):
+        """Store the payload of topic, and publish it retained with QoS 0."""
+        with self._lock:
+            self._payloads[topic] = payload
+            self._client.publish(topic, payload, retain=True)
+
+    def get(self, topic):
+        """Return the stored payload of topic, or None."""
+        return self._payloads.get(topic)
+
+    def republish(self):
+        with self._lock:
+            for topic, payload in self._payloads.items():
+                self._client.publish(topic, payload, retain=True)
+
+
+class RetainedMessages:
+    """The retained messages of one device: the device LWT, the HA discovery configs and the
+    state values. The three RetainedTopics share one lock.
 
     The publishes use QoS 0. paho drops a QoS 0 publish while MQTT is disconnected, and a
     publish that it queued for a connection that drops. on_connect calls republish() after
@@ -38,22 +62,24 @@ class RetainedMessages:
     """
 
     def __init__(self, client):
-        self.client = client
-        self.lock = Lock()
-        self.lwt = {}
-        self.discovery = {}
-        self.state = {}
+        self._client = client
+        lock = Lock()
+        self.lwt = RetainedTopics(client, lock)
+        self.discovery = RetainedTopics(client, lock)
+        self.state = RetainedTopics(client, lock)
 
-    def publish(self, topics, topic, payload):
-        with self.lock:
-            topics[topic] = payload
-            self.client.publish(topic, payload, retain=True)
+    def publish_event(self, topic, payload):
+        """Publish an event retained, and do not store it.
+
+        An event is a notification, not a current value. HA fires an event entity for each
+        message that it gets without the retain flag, so a republish of an event would run the
+        automations of the event again.
+        """
+        self._client.publish(topic, payload, retain=True)
 
     def republish(self):
-        with self.lock:
-            for topics in (self.lwt, self.discovery, self.state):
-                for topic, payload in topics.items():
-                    self.client.publish(topic, payload, retain=True)
+        for topics in (self.lwt, self.discovery, self.state):
+            topics.republish()
 
 
 def handle_device_message(msg, mydevice, retained, mqtt_topic, name, debug=False):
@@ -97,17 +123,12 @@ def handle_device_message(msg, mydevice, retained, mqtt_topic, name, debug=False
             name,
             f"publish to {mqtt_topic}/event/{event_topic_name}",
         )
-        # An event is a notification, not a current value, so retained does not keep it.
-        # HA fires an event entity for each message that it gets without the retain
-        # flag, so a republish of an event would run the automations of the event again.
-        retained.client.publish(
-            f"{mqtt_topic}/event/{event_topic_name}", json.dumps(value), retain=True
-        )
+        retained.publish_event(f"{mqtt_topic}/event/{event_topic_name}", json.dumps(value))
     if changed:
         if debug:
             hcprint(name, f"publishing {len(changed)} changed keys: {json.dumps(changed)}")
         for topic, payload in changed.items():
-            retained.publish(retained.state, topic, payload)
+            retained.state.publish(topic, payload)
 
 
 @click.command()
@@ -316,10 +337,6 @@ def client_connect(
     name = device["name"]
     mydevice = None
     discovery_published = False
-    # publish_ha_discovery publishes each config retained through this stand-in for paho.
-    discovery_client = SimpleNamespace(
-        publish=lambda topic, payload, retain: retained.publish(retained.discovery, topic, payload)
-    )
 
     def on_message(msg):
         nonlocal discovery_published
@@ -333,7 +350,7 @@ def client_connect(
                     discovery_file,
                     device,
                     mydevice.state,
-                    discovery_client,
+                    retained.discovery,
                     mqtt_topic,
                     events_as_sensors,
                 )
@@ -342,10 +359,10 @@ def client_connect(
             print(repr(e))
 
     def on_open(ws):
-        retained.publish(retained.lwt, f"{mqtt_topic}/LWT", "online")
+        retained.lwt.publish(f"{mqtt_topic}/LWT", "online")
 
     def on_close(ws, code, message):
-        retained.publish(retained.lwt, f"{mqtt_topic}/LWT", "offline")
+        retained.lwt.publish(f"{mqtt_topic}/LWT", "offline")
         hcprint(device["name"], "websocket closed, reconnecting...")
 
     retry_delay = 5
@@ -361,7 +378,7 @@ def client_connect(
             retry_delay = 5
         except Exception as e:
             print(now(), device["name"], "ERROR", e, file=sys.stderr, flush=True)
-            retained.publish(retained.lwt, f"{mqtt_topic}/LWT", "offline")
+            retained.lwt.publish(f"{mqtt_topic}/LWT", "offline")
 
         hcprint(name, f"reconnecting in {retry_delay}s")
         if shutdown:

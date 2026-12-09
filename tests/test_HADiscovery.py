@@ -29,7 +29,6 @@ class TestHADiscovery:
         for call in calls:
             args = call[0]  # positional arguments
             payload = args[1]
-            retain = call[1].get("retain", False)
             payload_data = json.loads(payload)
             # Check device info
             assert payload_data["device"]["identifiers"] == ["test_oven"]
@@ -42,7 +41,6 @@ class TestHADiscovery:
             assert payload_data["device"]["serial_number"] == "000000000000000001"
             assert payload_data["device"]["connections"] == [["mac", "02:00:00:00:00:01"]]
             assert payload_data["device"]["suggested_area"] == "Kitchen"
-            assert retain is True
 
     def test_binary_sensor_detection(
         self, mock_mqtt_client, sample_discovery_config, devices, device_state
@@ -919,12 +917,10 @@ class TestHADiscovery:
         # Check topic format
         for call in calls:
             args = call[0]
-            kwargs = call[1]
             topic = args[0]
             assert topic.startswith("homeassistant/")
             assert "/hcpy/" in topic
             assert topic.endswith("/config")
-            assert kwargs.get("retain") is True
 
     def test_control_component_types_constant(self):
         """Test CONTROL_COMPONENT_TYPES constant"""

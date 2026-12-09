@@ -8,7 +8,7 @@ CONTROL_COMPONENT_TYPES = ["switch", "number", "light", "button", "select"]
 
 
 def publish_ha_discovery(
-    discovery_yaml_path, device, device_state, client, mqtt_topic, events_as_sensors
+    discovery_yaml_path, device, device_state, store, mqtt_topic, events_as_sensors
 ):
     config = None
     try:
@@ -241,7 +241,7 @@ def publish_ha_discovery(
                 ack_topic = clean_international_text(
                     f"{HA_DISCOVERY_PREFIX}/select/hcpy/" f"{device_ident}_acknowledgeevent/config"
                 )
-                client.publish(ack_topic, json.dumps(ack_payload), retain=True)
+                store.publish(ack_topic, json.dumps(ack_payload))
             continue
 
         if (
@@ -463,7 +463,7 @@ def publish_ha_discovery(
                 if k not in ("additive_binary_sensor", "additive_binary_sensor_config")
             }
 
-        client.publish(discovery_topic, json.dumps(discovery_payload), retain=True)
+        store.publish(discovery_topic, json.dumps(discovery_payload))
 
         # Additive binary_sensor: mirror an event feature (Present -> ON,
         # Off -> OFF) as a binary_sensor WITHOUT replacing the event entity.
@@ -502,4 +502,4 @@ def publish_ha_discovery(
                 f"{HA_DISCOVERY_PREFIX}/binary_sensor/hcpy/"
                 f"{device_ident}_{feature_id}_active/config"
             )
-            client.publish(binary_topic, json.dumps(binary_payload), retain=True)
+            store.publish(binary_topic, json.dumps(binary_payload))

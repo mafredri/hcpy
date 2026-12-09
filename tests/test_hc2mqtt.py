@@ -29,9 +29,11 @@ def make_client():
 
 
 def make_retained(client, payloads=None):
-    """Build a RetainedMessages whose state dict holds payloads, as {topic: payload}."""
+    """Build a RetainedMessages that stores payloads, as {topic: payload}, as state values."""
     retained = RetainedMessages(client)
-    retained.state.update(payloads or {})
+    for topic, payload in (payloads or {}).items():
+        retained.state.publish(topic, payload)
+    client.reset_mock()
     return retained
 
 
@@ -53,7 +55,6 @@ class TestNoop:
         retained = RetainedMessages(client)
         handle_device_message(None, device, retained, TOPIC, NAME)
         client.publish.assert_not_called()
-        assert retained.state == {}
 
     def test_empty_message(self, _hcprint):
         client = make_client()
@@ -61,7 +62,6 @@ class TestNoop:
         retained = RetainedMessages(client)
         handle_device_message({}, device, retained, TOPIC, NAME)
         client.publish.assert_not_called()
-        assert retained.state == {}
 
     def test_all_values_unchanged(self, _hcprint):
         """When every key in the message matches the stored state payload, nothing publishes."""
@@ -140,7 +140,7 @@ class TestNoneValues:
 
         client.publish.assert_not_called()
         assert "BSH.Common.Status.DoorState" not in device.state
-        assert retained.state == {}
+        assert retained.state.get(DOOR_TOPIC) is None
 
     def test_none_for_existing_key_published(self, _hcprint):
         """An existing key set to None is a real change and gets published."""
@@ -153,7 +153,7 @@ class TestNoneValues:
         assert client.publish.call_count == 1
         payloads = published_payloads(client)
         assert payloads[f"{TOPIC}/state/bsh_common_status_doorstate"] == "None"
-        assert retained.state[DOOR_TOPIC] == "None"
+        assert retained.state.get(DOOR_TOPIC) == "None"
         assert device.state["BSH.Common.Status.DoorState"] is None
 
 
@@ -181,7 +181,6 @@ class TestEvents:
         handle_device_message(msg, device, retained, TOPIC, NAME)
 
         assert "BSH.Common.Event.ProgramFinished" not in device.state
-        assert retained.state == {}
 
     def test_event_not_stored_in_published_state(self, _hcprint):
         """Events bypass the diff mechanism entirely."""
@@ -501,7 +500,7 @@ class TestSentinel:
         # First time: None for existing key. Never published, so it's new.
         handle_device_message({"BSH.Common.Status.DoorState": None}, device, retained, TOPIC, NAME)
         assert client.publish.call_count == 1
-        assert retained.state[DOOR_TOPIC] == "None"
+        assert retained.state.get(DOOR_TOPIC) == "None"
         client.reset_mock()
 
         # Second time: None again. Already published as None, skip.
