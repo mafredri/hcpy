@@ -182,7 +182,7 @@ def publish_ha_discovery(
         # Names that contain ".Command." are the <command> elements of the device
         # description. A description change can change the access of a command, and the
         # access at discovery is often the access in devices.json, "none". Discovery
-        # treats a command as writeOnly, so its data type alone gives its component.
+        # treats a command as writeOnly, so the access does not change its component.
         is_command = ".Command." in name
         if is_command:
             access = "writeonly"

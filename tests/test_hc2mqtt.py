@@ -1157,7 +1157,7 @@ class TestClientConnectAvailability:
         messages = [hob_info(), writeonly_change(), none_change()]
         run_client_connect(MockSocket, broker, [messages], tmp_path, after_message)
 
-        # The hob is off at connect, then powers on, then runs a presence session.
+        # The access is none from devices.json, then WRITEONLY, then NONE.
         assert seen == [False, True, False]
 
     def test_level_not_published_again_after_websocket_reconnect(

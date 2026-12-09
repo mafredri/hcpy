@@ -505,9 +505,11 @@ for each recognised property of your devices.
 
 The device changes the access and the `available` flag of features with
 description changes (`/ro/descriptionChange` and `/ro/allDescriptionChanges`).
-For example, a hob accepts `BSH.Common.Command.StartBluetoothPresenceDetection`
-only while it is on. `hcpy` publishes a retained availability level for each
-feature to `homeconnect/[devicename]/availability/[feature]`:
+For example, a hob reports access `none` for
+`BSH.Common.Command.StartBluetoothPresenceDetection` at times, such as while it
+is off and during a presence session. A press at access `none` gets a 400.
+`hcpy` publishes a retained availability level for each feature to
+`homeconnect/[devicename]/availability/[feature]`:
 
 - `unavailable`: the `available` flag of the feature is false.
 - `writable`: the access is `readWrite` or `writeOnly`.
@@ -525,9 +527,12 @@ the device refuses a write, the state does not change, and the HA toggle returns
 to the real state.
 
 The access of a command at discovery is often `none`, so discovery gives a
-command the component of a `writeOnly` feature: a boolean command is a button.
-Discovery removes the entities of other components that earlier versions
-published for a command.
+command the component of a `writeOnly` feature with the same data type. Only a
+boolean command is a button. A command with another data type gets the
+component of its data type. For example,
+`BSH.Common.Command.SetWaterHardness` (refCID 18, refDID 81) is a sensor. A
+`MAGIC_OVERRIDES` entry sets the component of a feature. Discovery removes the
+entities of other components that earlier versions published for a command.
 
 ### Duration semantics (SECONDS, not minutes)
 
