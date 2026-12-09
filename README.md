@@ -536,8 +536,8 @@ registry. An answer with an error code also counts. After an error answer to
 `/ro/allDescriptionChanges`, `hcpy` uses the access in `devices.json` or in a
 description change of an earlier connection. After an error answer to the info
 request, the device data in the discovery messages has no MAC address, versions
-or serial number. If the device does not answer a request, `hcpy` publishes no
-availability levels and no discovery messages on that connection.
+or serial number. If the device has not answered each request 10 seconds after
+`hcpy` sent them, `hcpy` closes the connection and connects again.
 
 ### Components
 

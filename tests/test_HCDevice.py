@@ -1,4 +1,5 @@
 import json
+import queue
 import threading
 from unittest.mock import Mock, patch
 
@@ -11,7 +12,8 @@ def make_device(services, features=None):
     """Build an HCDevice with pre-set services, ready to call reconnect().
 
     Sets the services event so reconnect() proceeds past the wait.
-    Mocks ws.send and ws.close so nothing hits the network.
+    Mocks ws.send and ws.close so nothing hits the network. Nothing answers the reconnect
+    requests, so reconnect() does not wait for answers.
     """
     ws = Mock()
     device_config = {
@@ -23,6 +25,7 @@ def make_device(services, features=None):
     dev.tx_msg_id = 1000
     dev.services = services
     dev._services_event.set()
+    dev.ANSWER_TIMEOUT = 0
     return dev
 
 
@@ -520,3 +523,31 @@ class TestReconnectRequestsAnswered:
 
         dev.handle_message(response(descriptions, []))
         assert dev.reconnect_requests_answered()
+
+
+@patch("HCDevice.HCDevice.print")
+class TestReconnectAnswerTimeout:
+    def test_unanswered_request_closes_websocket(self, _print):
+        dev = make_device(IZ_SERVICES)
+
+        dev.reconnect()
+
+        dev.ws.close.assert_called_once()
+
+    def test_answers_in_time_keep_websocket_open(self, _print):
+        dev = make_device(IZ_SERVICES)
+        dev.ANSWER_TIMEOUT = 5
+        requests = queue.Queue()
+        dev.ws.send.side_effect = requests.put
+        reconnect = threading.Thread(target=dev.reconnect)
+        reconnect.start()
+
+        while (request := requests.get(timeout=5))["resource"] != "/ro/allDescriptionChanges":
+            if request["action"] == "GET" and request["resource"] != "/ci/services":
+                dev.handle_message(response(request, []))
+        dev.handle_message(response(request, []))
+        reconnect.join(timeout=5)
+
+        assert not reconnect.is_alive()
+        assert dev.reconnect_requests_answered()
+        dev.ws.close.assert_not_called()

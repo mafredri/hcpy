@@ -71,6 +71,10 @@ def feature_availability(feature):
 
 
 class HCDevice:
+    # Seconds that reconnect() waits for the answers to the reconnect requests. After the
+    # timeout, reconnect() closes the websocket.
+    ANSWER_TIMEOUT = 10
+
     def __init__(self, ws, device, debug=False):
         self.ws = ws
         self.features_lock = threading.Lock()
@@ -92,10 +96,12 @@ class HCDevice:
         # device answered /ci/services. unanswered_reconnect_requests holds the msgIDs of the
         # reconnect requests that the device did not answer yet. reconnect() holds
         # reconnect_lock while it sends them, and get() takes the lock again to add a msgID,
-        # so the lock is reentrant.
+        # so the lock is reentrant. _reconnect_requests_answered is set when the device has
+        # answered each reconnect request.
         self.reconnect_lock = threading.RLock()
         self.reconnect_requests_sent = False
         self.unanswered_reconnect_requests = set()
+        self._reconnect_requests_answered = threading.Event()
         self.set_init_feature_values()
 
     def set_init_feature_values(self):
@@ -260,8 +266,7 @@ class HCDevice:
         code. Until then, the features can hold the access in devices.json or in a
         description change of an earlier connection, and the state can lack the device info.
         """
-        with self.reconnect_lock:
-            return self.reconnect_requests_sent and not self.unanswered_reconnect_requests
+        return self._reconnect_requests_answered.is_set()
 
     # Test the feature of an appliance agains a data object
     def test_feature(self, data_array):
@@ -486,6 +491,12 @@ class HCDevice:
             self.get("/ro/allDescriptionChanges", reconnect_request=True)
             self.reconnect_requests_sent = True
 
+        # A reconnect request without an answer, also after a failed send, closes the
+        # connection here. The reconnect loop of hc2mqtt then connects again.
+        if not self._reconnect_requests_answered.wait(timeout=self.ANSWER_TIMEOUT):
+            self.print("timeout waiting for answers to reconnect requests, closing connection")
+            self.ws.close()
+
     def handle_message(self, buf):
         msg = json.loads(buf)
         if self.debug:
@@ -620,6 +631,8 @@ class HCDevice:
         if action == "RESPONSE":
             with self.reconnect_lock:
                 self.unanswered_reconnect_requests.discard(msg.get("msgID"))
+                if self.reconnect_requests_sent and not self.unanswered_reconnect_requests:
+                    self._reconnect_requests_answered.set()
 
         # return whatever we've parsed out of it
         return values

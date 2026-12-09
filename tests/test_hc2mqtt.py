@@ -1126,6 +1126,7 @@ class FakeDevice:
         self.messages = messages
         self.inbox = queue.Queue()
         self.observe = lambda: None
+        self.closed = threading.Event()
 
     def send(self, msg):
         if msg["action"] == "GET":
@@ -1137,7 +1138,7 @@ class FakeDevice:
             self.inbox.put(None)
 
     def close(self):
-        pass
+        self.closed.set()
 
     def run_forever(self, on_message, on_open, on_close, on_error):
         on_open(self)
@@ -1244,6 +1245,7 @@ class TestReconnectRequestAnswers:
             ([s for s in SERVICES if s["service"] != "iz"], "/ci/info"),
         ],
     )
+    @patch("HCDevice.HCDevice.ANSWER_TIMEOUT", 0)
     def test_unanswered_request_holds_levels_and_discovery(
         self, _dev_print, _print, MockSocket, _time, services, resource, tmp_path
     ):
@@ -1252,10 +1254,14 @@ class TestReconnectRequestAnswers:
 
         run_client_connect(MockSocket, broker, [hob], tmp_path)
 
+        # Also after the timeout closes the websocket, no level and no discovery is published.
+        assert hob.closed.wait(timeout=5)
+
         assert broker.retained[BT_START_STATE] == "False"
         assert BT_START_TOPIC not in broker.retained
         assert discovery_topics(broker.retained) == set()
 
+    @patch("HCDevice.HCDevice.ANSWER_TIMEOUT", 0)
     def test_answer_with_other_msgid_does_not_count(
         self, _dev_print, _print, MockSocket, _time, tmp_path
     ):
@@ -1264,6 +1270,8 @@ class TestReconnectRequestAnswers:
         hob = FakeDevice({DESCRIPTIONS: answer}, [writeonly_change()])
 
         run_client_connect(MockSocket, broker, [hob], tmp_path)
+
+        assert hob.closed.wait(timeout=5)
 
         assert broker.retained[BT_START_STATE] == "False"
         assert BT_START_TOPIC not in broker.retained
