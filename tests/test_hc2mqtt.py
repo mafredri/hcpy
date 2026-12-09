@@ -359,38 +359,6 @@ class TestClientConnectDiscovery:
 
 
 @patch("hc2mqtt.hcprint")
-class TestReconnectSync:
-    """When the WebSocket drops and reconnects, retained.clear(retained.state) runs
-    in the while True loop. Everything must republish even if values haven't
-    changed, because the broker may have lost retained messages or HA may have
-    restarted."""
-
-    def test_clear_forces_full_republish(self, _hcprint):
-        """Simulates the reconnect lifecycle: publish -> clear -> same values
-        arrive -> all keys republish."""
-        client = make_client()
-        device = make_device()
-        retained = RetainedMessages(client)
-
-        state = {
-            "BSH.Common.Status.DoorState": "Closed",
-            "BSH.Common.Setting.PowerState": "On",
-            "BSH.Common.Status.OperationState": "Ready",
-        }
-        handle_device_message(state, device, retained, TOPIC, NAME)
-        assert client.publish.call_count == 3
-        client.reset_mock()
-
-        # WebSocket drops, while loop creates new HCDevice and clears the state payloads.
-        retained.clear(retained.state)
-        device.state.clear()
-
-        # Same values arrive from /ro/allMandatoryValues on the new connection.
-        handle_device_message(state, device, retained, TOPIC, NAME)
-        assert client.publish.call_count == 3
-
-
-@patch("hc2mqtt.hcprint")
 class TestPayloadFormat:
     """HA sensors consume these MQTT payloads. Verify the str() / json.dumps()
     contract for every type that comes out of parse_values."""
@@ -737,21 +705,40 @@ class TestMqttRepublish:
         del before[EVENT_TOPIC]
         assert hcpy.broker.retained == {**before, "homeconnect/LWT": "online"}
 
-    def test_discovery_of_previous_websocket_connection_not_published(self, hcpy):
+    def test_stored_messages_of_previous_websocket_connection_published_on_connect(self, hcpy):
         def first(send):
             send(DEVICE_INFO)
-            assert discovery_topics(hcpy.broker.retained) == DISCOVERY_TOPICS
+            send({"BSH.Common.Status.DoorState": "Closed"})
 
         def second(send):
-            # Device info of this connection did not arrive yet.
+            # Device info of this connection did not arrive yet. The broker restarts without
+            # persistence.
             hcpy.broker.connected = False
             hcpy.broker.retained.clear()
             hcpy.mqtt_connect()
 
         hcpy.run(first, second, ha_discovery=True)
 
-        assert hcpy.broker.retained[LWT_TOPIC] == "online"
-        assert discovery_topics(hcpy.broker.retained) == set()
+        assert hcpy.broker.retained[DOOR_TOPIC] == "Closed"
+        assert discovery_topics(hcpy.broker.retained) == DISCOVERY_TOPICS
+
+    def test_unchanged_value_not_published_again_after_websocket_reconnect(self, hcpy):
+        def connection(send):
+            send({"BSH.Common.Status.DoorState": "Closed"})
+
+        hcpy.run(connection, connection)
+
+        door = [payload for topic, payload in hcpy.broker.published if topic == DOOR_TOPIC]
+        assert door == ["Closed"]
+
+    def test_value_changed_during_websocket_disconnect_published_after_reconnect(self, hcpy):
+        hcpy.run(
+            lambda send: send({"BSH.Common.Status.DoorState": "Closed"}),
+            lambda send: send({"BSH.Common.Status.DoorState": "Open"}),
+        )
+
+        door = [payload for topic, payload in hcpy.broker.published if topic == DOOR_TOPIC]
+        assert door == ["Closed", "Open"]
 
     def test_republish_racing_new_value_leaves_newest_on_broker(self, hcpy):
         """The newest payload of a topic is the last payload that goes to the broker.

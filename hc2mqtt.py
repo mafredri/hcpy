@@ -49,10 +49,6 @@ class RetainedMessages:
             topics[topic] = payload
             self.client.publish(topic, payload, retain=True)
 
-    def clear(self, topics):
-        with self.lock:
-            topics.clear()
-
     def republish(self):
         with self.lock:
             for topics in (self.lwt, self.discovery, self.state):
@@ -357,8 +353,6 @@ def client_connect(
         try:
             ws = HCSocket(host, device["key"], device.get("iv", None), domain_suffix, debug)
             mydevice = HCDevice(ws, device, debug)
-            retained.clear(retained.state)
-            retained.clear(retained.discovery)
             discovery_published = False  # Re-publish discovery on each new connection.
             dev[clean_international_text(name)] = mydevice
             hcprint(name, f"connecting to {host}")
