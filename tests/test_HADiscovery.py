@@ -1384,17 +1384,23 @@ UNLESS_UNAVAILABLE = {"unavailable": False, "available": True, "writable": True}
 
 
 class TestFeatureAvailability:
-    def test_button_available_only_when_writable(self, sample_discovery_config, device_state):
+    def test_override_button_available_only_when_writable(
+        self, sample_discovery_config, device_state
+    ):
         """A button shows no value, so it is useful only while the device accepts a press."""
+        discovery_config = sample_discovery_config.copy()
+        discovery_config["MAGIC_OVERRIDES"] = {
+            "BSH.Common.Setting.ChildLock": {"component_type": "button"}
+        }
         feature = {
-            "name": "BSH.Common.Command.AbortProgram",
-            "access": "writeOnly",
+            "name": "BSH.Common.Setting.ChildLock",
+            "access": "readWrite",
             "refCID": "01",
             "refDID": "00",
         }
-        broker = discover({"512": feature}, sample_discovery_config, device_state)
+        broker = discover({"524": feature}, discovery_config, device_state)
 
-        feature_id = "bsh_common_command_abortprogram"
+        feature_id = "bsh_common_setting_childlock"
         config = broker.config(config_topic("button", feature_id))
         assert available_per_level(config, feature_id) == ONLY_WRITABLE
 
@@ -1565,9 +1571,8 @@ class TestCommandDiscovery:
         """Earlier versions gave a command the component of its access at discovery."""
         old = FakeBroker(
             {
-                config_topic("binary_sensor", self.FEATURE_ID): "{}",
-                config_topic("sensor", self.FEATURE_ID): "{}",
-                config_topic("switch", self.FEATURE_ID): "{}",
+                config_topic(component, self.FEATURE_ID): "{}"
+                for component in ("binary_sensor", "sensor", "switch", "number", "select")
             }
         )
 
@@ -1624,7 +1629,7 @@ class TestCommandDiscovery:
         features = {
             "556": {
                 "name": "BSH.Common.Command.SetWaterHardness",
-                "access": "writeOnly",
+                "access": "none",
                 "refCID": "18",
                 "refDID": "81",
             },

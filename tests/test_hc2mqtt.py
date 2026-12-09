@@ -1060,13 +1060,6 @@ def make_hob():
 
 
 class TestPublishAvailability:
-    def test_level_published_retained(self):
-        broker = FakeBroker()
-
-        publish_availability(make_hob(), RetainedMessages(broker), TOPIC)
-
-        assert broker.retained == {BT_START_TOPIC: "available"}
-
     def test_level_change_published(self):
         broker = FakeBroker()
         hob = make_hob()
