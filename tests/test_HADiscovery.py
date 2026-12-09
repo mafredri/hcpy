@@ -793,7 +793,7 @@ class TestHADiscovery:
         for call in calls:
             args = call[0]
             topic = args[0]
-            if "button" in topic and "acknowledge" in topic:
+            if "button" in topic and "acknowledge" in topic and args[1]:
                 raise AssertionError(f"Unexpected per-event ack button: {topic}")
 
         # No generic AcknowledgeEvent button with the broken hardcoded true
@@ -1575,6 +1575,30 @@ class TestCommandDiscovery:
 
         topics = [t for t in broker.retained if t.endswith(f"_{self.FEATURE_ID}/config")]
         assert topics == [config_topic("button", self.FEATURE_ID)]
+
+    def test_acknowledge_select_removes_old_button(self, sample_discovery_config, device_state):
+        """Discovery publishes a select for AcknowledgeEvent on a topic of its own."""
+        features = {
+            "6": {
+                "name": "BSH.Common.Command.AcknowledgeEvent",
+                "access": "writeOnly",
+                "refCID": "15",
+                "refDID": "81",
+            },
+            "540": {
+                "name": "BSH.Common.Event.ProgramFinished",
+                "access": "read",
+                "handling": "acknowledge",
+                "values": {"0": "Off", "1": "Present"},
+            },
+        }
+        button = config_topic("button", "bsh_common_command_acknowledgeevent")
+        old = FakeBroker({button: "{}"})
+
+        broker = discover(features, sample_discovery_config, device_state, old)
+
+        assert config_topic("select", "acknowledgeevent") in broker.retained
+        assert button not in broker.retained
 
     def test_command_with_value_is_not_a_button(self, sample_discovery_config, device_state):
         """SetWaterHardness takes a value, so a press with true is not a valid write."""

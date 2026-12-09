@@ -125,6 +125,13 @@ def publish_ha_discovery(
             print(now(), "HADiscovery - adding LocalControlActive availability topic")
             local_control_lockout = True
 
+    published = set()  # The topics of the configs that this call publishes.
+
+    def publish(topic, payload):
+        published.add(topic)
+        store.publish(topic, payload)
+
+    command_ids = []
     for feature in ADDITIONAL_FEATURES + list(device["features"].values()):
         if "name" not in feature:
             continue  # TODO we could display things based on UID?
@@ -179,6 +186,7 @@ def publish_ha_discovery(
         is_command = ".Command." in name
         if is_command:
             access = "writeonly"
+            command_ids.append(feature_id)
         value = feature.get("value", None)
         values = feature.get("values", None)
         state_topic = f"{mqtt_topic}/state/{feature_id}"
@@ -265,7 +273,7 @@ def publish_ha_discovery(
                 ack_topic = clean_international_text(
                     f"{HA_DISCOVERY_PREFIX}/select/hcpy/" f"{device_ident}_acknowledgeevent/config"
                 )
-                store.publish(ack_topic, json.dumps(ack_payload))
+                publish(ack_topic, json.dumps(ack_payload))
             continue
 
         if (
@@ -494,18 +502,7 @@ def publish_ha_discovery(
                 if k not in ("additive_binary_sensor", "additive_binary_sensor_config")
             }
 
-        store.publish(discovery_topic, json.dumps(discovery_payload))
-
-        # Earlier hcpy versions gave a command the component of its access at
-        # discovery. An empty retained config makes HA remove such an entity.
-        if is_command:
-            for old_type in ACCESS_COMPONENT_TYPES:
-                if old_type == component_type:
-                    continue
-                old_topic = clean_international_text(
-                    f"{HA_DISCOVERY_PREFIX}/{old_type}/hcpy/{device_ident}_{feature_id}/config"
-                )
-                store.publish(old_topic, "")
+        publish(discovery_topic, json.dumps(discovery_payload))
 
         # Additive binary_sensor: mirror an event feature (Present -> ON,
         # Off -> OFF) as a binary_sensor WITHOUT replacing the event entity.
@@ -548,4 +545,15 @@ def publish_ha_discovery(
                 f"{HA_DISCOVERY_PREFIX}/binary_sensor/hcpy/"
                 f"{device_ident}_{feature_id}_active/config"
             )
-            store.publish(binary_topic, json.dumps(binary_payload))
+            publish(binary_topic, json.dumps(binary_payload))
+
+    # Earlier hcpy versions gave a command the component of its access at discovery. An empty
+    # retained config makes HA remove such an entity. This runs after the loop, so a continue
+    # in the loop does not skip it.
+    for feature_id in command_ids:
+        for old_type in ACCESS_COMPONENT_TYPES:
+            old_topic = clean_international_text(
+                f"{HA_DISCOVERY_PREFIX}/{old_type}/hcpy/{device_ident}_{feature_id}/config"
+            )
+            if old_topic not in published:
+                store.publish(old_topic, "")
