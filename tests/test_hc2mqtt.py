@@ -544,9 +544,9 @@ def discovery_topics(broker_retained):
 
 
 class Hcpy:
-    """Run hc2mqtt with a FakeBroker as the paho client and one scripted device.
+    """Run hc2mqtt with a FakeBroker as the paho client and scripted devices.
 
-    Patch Thread, so that the test runs the device thread.
+    Patch Thread, so that the test runs each device thread.
     """
 
     def __init__(self, tmp_path):
@@ -565,15 +565,10 @@ class Hcpy:
         thread.start.side_effect = lambda: self.started.append(thread)
         return thread
 
-    def run(self, *connections, ha_discovery=False):
-        """Run client_connect for the device, with one websocket connection per script.
-
-        Each script runs while its connection is open. It gets a function that delivers
-        one device message. client_connect catches exceptions, so run() raises the first
-        exception of a script again.
-        """
+    def start(self, devices=(DEVICE,), ha_discovery=False):
+        """Run hc2mqtt and return the device threads that it starts."""
         devices_file = self.tmp_path / "devices.json"
-        devices_file.write_text(json.dumps([DEVICE]))
+        devices_file.write_text(json.dumps(list(devices)))
         discovery_file = self.tmp_path / "discovery.yaml"
         discovery_file.write_text("HA_DISCOVERY_PREFIX: homeassistant\n")
         # An empty config file, so that a config file of the user has no effect.
@@ -590,11 +585,24 @@ class Hcpy:
         if ha_discovery:
             args.append("--ha-discovery")
         # The network thread of FakeBroker stops at once, so hc2mqtt exits after it starts the
-        # device thread.
+        # device threads.
         with pytest.raises(SystemExit):
             hc2mqtt.main(args, standalone_mode=False)
-        (device_thread,) = self.started
-        self.started.clear()
+        threads, self.started = self.started, []
+        return threads
+
+    def run(self, *connections, ha_discovery=False):
+        """Run hc2mqtt with one device, and run its thread with run_device()."""
+        (device_thread,) = self.start(ha_discovery=ha_discovery)
+        self.run_device(device_thread, *connections)
+
+    def run_device(self, device_thread, *connections):
+        """Run client_connect for a device, with one websocket connection per script.
+
+        Each script runs while its connection is open. It gets a function that delivers
+        one device message. client_connect catches exceptions, so run_device() raises the
+        first exception of a script again.
+        """
 
         def make_device(script, last):
             device = Mock()
@@ -615,6 +623,7 @@ class Hcpy:
             return device
 
         errors = []
+        self.shutdown.is_set.return_value = False
         self.MockDevice.side_effect = [
             make_device(script, i == len(connections) - 1) for i, script in enumerate(connections)
         ]
@@ -685,24 +694,17 @@ class TestMqttRepublish:
 
         assert hcpy.broker.retained[LWT_TOPIC] == "online"
 
-    def test_broker_that_lost_retained_messages_gets_them_on_connect(self, hcpy):
-        before = {}
+    def test_stored_messages_of_each_device_published_on_connect(self, hcpy):
+        oven, dryer = hcpy.start(devices=[DEVICE, {**DEVICE, "name": "TestDryer"}])
+        hcpy.broker.connected = False
+        hcpy.run_device(oven, lambda send: send({"BSH.Common.Status.DoorState": "Closed"}))
+        hcpy.run_device(dryer, lambda send: send({"BSH.Common.Status.DoorState": "Open"}))
 
-        def connection(send):
-            send(DEVICE_INFO)
-            send({"BSH.Common.Status.DoorState": "Closed"})
-            send({"BSH.Common.Event.ProgramFinished": "Present"})
-            before.update(hcpy.broker.retained)
-            # The broker restarts without persistence.
-            hcpy.broker.connected = False
-            hcpy.broker.retained.clear()
-            hcpy.mqtt_connect()
+        hcpy.mqtt_connect()
 
-        hcpy.run(connection, ha_discovery=True)
-
-        assert {LWT_TOPIC, DOOR_TOPIC, EVENT_TOPIC} | DISCOVERY_TOPICS <= set(before)
-        del before[EVENT_TOPIC]
-        assert hcpy.broker.retained == {**before, "homeconnect/LWT": "online"}
+        assert hcpy.broker.retained[DOOR_TOPIC] == "Closed"
+        dryer_door_topic = "homeconnect/TestDryer/state/bsh_common_status_doorstate"
+        assert hcpy.broker.retained[dryer_door_topic] == "Open"
 
     def test_stored_messages_of_previous_websocket_connection_published_on_connect(self, hcpy):
         def first(send):
@@ -781,6 +783,51 @@ class TestMqttRepublish:
         door = [payload for topic, payload in hcpy.broker.published if topic == DOOR_TOPIC]
         assert door == ["Closed", "Closed", "Open"]
         assert hcpy.broker.retained[DOOR_TOPIC] == "Open"
+
+
+@patch("hc2mqtt.time")
+@patch("hc2mqtt.HCSocket")
+@patch("hc2mqtt.HCDevice")
+@patch("hc2mqtt.hcprint")
+class TestDeviceOfflineRepublish:
+    """The offline device LWT that hcpy publishes while MQTT is down goes to the broker on
+    the next republish."""
+
+    def test_offline_from_websocket_close(self, _hcprint, MockDevice, MockSocket, _time):
+        broker = FakeBroker()
+        retained = RetainedMessages(broker)
+
+        def run_forever(on_message, on_open, on_close):
+            on_open(Mock())
+            broker.connected = False
+            on_close(Mock(), None, None)
+
+        MockDevice.return_value.run_forever = run_forever
+        MockSocket.side_effect = [Mock(), SystemExit]
+
+        with pytest.raises(SystemExit):
+            client_connect(retained, DEVICE, TOPIC, "", False)
+        assert broker.retained[LWT_TOPIC] == "online"
+
+        broker.connected = True
+        retained.republish()
+
+        assert broker.retained[LWT_TOPIC] == "offline"
+
+    def test_offline_from_failed_websocket_connect(self, _hcprint, MockDevice, MockSocket, _time):
+        broker = FakeBroker()
+        broker.connected = False
+        retained = RetainedMessages(broker)
+        MockSocket.side_effect = [OSError("connection refused"), SystemExit]
+
+        with pytest.raises(SystemExit):
+            client_connect(retained, DEVICE, TOPIC, "", False)
+        assert LWT_TOPIC not in broker.retained
+
+        broker.connected = True
+        retained.republish()
+
+        assert broker.retained[LWT_TOPIC] == "offline"
 
 
 class TestMqttSocketWrites:

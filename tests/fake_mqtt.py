@@ -11,6 +11,10 @@ class FakeBroker:
     An empty retained payload removes the topic, as on a real broker. While disconnected,
     a publish is lost, as a QoS 0 publish in paho. reconnect() calls on_connect, as paho
     does after a successful connect.
+
+    publish() changes the broker at once, in the thread that calls it. FakeBroker does not
+    model the write path of paho: the packet queue, and the thread that writes the packets
+    to the socket.
     """
 
     def __init__(self, broker_retained=None):
