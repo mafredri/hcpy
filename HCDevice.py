@@ -498,10 +498,6 @@ class HCDevice:
 
         values = {}
 
-        if action == "RESPONSE":
-            with self.reconnect_lock:
-                self.unanswered_reconnect_requests.discard(msg.get("msgID"))
-
         if "code" in msg:
             values = {
                 "error": msg["code"],
@@ -618,6 +614,12 @@ class HCDevice:
 
         else:
             self.print("Unknown message", msg)
+
+        # Mark the request answered after the reply is applied. If the reply raises an
+        # exception, the request stays unanswered.
+        if action == "RESPONSE":
+            with self.reconnect_lock:
+                self.unanswered_reconnect_requests.discard(msg.get("msgID"))
 
         # return whatever we've parsed out of it
         return values

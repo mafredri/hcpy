@@ -496,3 +496,27 @@ class TestMsgID:
         writer.join(timeout=5)
 
         assert sent == [1000, 1001]
+
+
+def response(request, data):
+    """Return the RESPONSE of the device to request, with data."""
+    return json.dumps({**request, "action": "RESPONSE", "data": data})
+
+
+@patch("HCDevice.HCDevice.print")
+class TestReconnectRequestsAnswered:
+    def test_reply_that_raises_leaves_request_unanswered(self, _print):
+        dev = make_device(IZ_SERVICES, features={"39": {"name": BT_START}})
+        dev.reconnect()
+        requests = [c.args[0] for c in dev.ws.send.call_args_list if c.args[0]["action"] == "GET"]
+        *others, descriptions = requests[1:]  # requests[0] is /ci/services.
+        assert descriptions["resource"] == "/ro/allDescriptionChanges"
+        for request in others:
+            dev.handle_message(response(request, []))
+
+        with pytest.raises(KeyError):
+            dev.handle_message(response(descriptions, [{"access": "READ"}]))
+        assert not dev.reconnect_requests_answered()
+
+        dev.handle_message(response(descriptions, []))
+        assert dev.reconnect_requests_answered()
